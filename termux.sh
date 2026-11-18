@@ -2961,7 +2961,7 @@ def _run_cli(args) -> int:
         if workers is None:
             workers = DEFAULT_WORKERS
             if sys.stdin.isatty():
-                raw = input(f"Workers paralelos [{DEFAULT_WORKERS}]: ").strip()
+                raw = input(f"Parallel workers [{DEFAULT_WORKERS}]: ").strip()
                 if raw:
                     try:
                         workers = int(raw)
