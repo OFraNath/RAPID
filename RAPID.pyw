@@ -920,17 +920,17 @@ def _friendly_network_error(error: BaseException, url: str) -> str:
     detail = _redact_error(error, url)
     if isinstance(error, requests.exceptions.SSLError):
         return (
-            "Falha na validação do certificado SSL. O RAPID mantém a verificação ativa; "
-            "confira a inspeção HTTPS do antivírus/proxy, instale a CA raiz confiável no sistema "
-            "ou configure REQUESTS_CA_BUNDLE/SSL_CERT_FILE. Detalhe: " + detail
+            "SSL certificate validation failed. RAPID keeps verification enabled; "
+            "check your antivirus/proxy HTTPS inspection, install the trusted root CA in the system "
+            "or configure REQUESTS_CA_BUNDLE/SSL_CERT_FILE. Detail: " + detail
         )
     if _is_dns_error(error):
         return (
-            f"Falha de DNS ao resolver o servidor {_safe_url_for_log(url)}. "
-            "Verifique DNS, VPN, proxy ou roteador. Detalhe: " + detail
+            f"DNS failure resolving server {_safe_url_for_log(url)}. "
+            "Check DNS, VPN, proxy or router. Detail: " + detail
         )
     if isinstance(error, requests.exceptions.Timeout):
-        return "Tempo de conexão esgotado; verifique a estabilidade da rede. Detalhe: " + detail
+        return "Connection timed out; check your network stability. Detail: " + detail
     return detail
 
 
@@ -946,8 +946,8 @@ def _request_with_retries(session, method: str, url: str, log: logging.Logger, *
                 if attempt >= MAX_RETRIES:
                     response.raise_for_status()
                 log.warning(
-                    f"{method.upper()} recebeu HTTP {status} ({attempt}/{MAX_RETRIES}); "
-                    "tentando novamente."
+                    f"{method.upper()} received HTTP {status} ({attempt}/{MAX_RETRIES}); "
+                    "retrying."
                 )
                 response.close()
                 _backoff(attempt)
@@ -961,7 +961,7 @@ def _request_with_retries(session, method: str, url: str, log: logging.Logger, *
             if response is not None:
                 response.close()
             log.warning(
-                f"{method.upper()} falhou ({attempt}/{MAX_RETRIES}): "
+                f"{method.upper()} failed ({attempt}/{MAX_RETRIES}): "
                 f"{_friendly_network_error(e, url)}"
             )
             if attempt >= MAX_RETRIES:
@@ -973,7 +973,7 @@ def _request_with_retries(session, method: str, url: str, log: logging.Logger, *
 def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("URL inválida: informe um endereço HTTP ou HTTPS completo.")
+        raise ValueError("Invalid URL: enter a complete HTTP or HTTPS address.")
 
     head = None
     total = 0
@@ -1013,8 +1013,8 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
                 range_total = parsed_range[2]
                 if total and total != range_total:
                     raise RuntimeError(
-                        f"Metadata inconsistente: HEAD informou {total} bytes, "
-                        f"mas Content-Range informou {range_total} bytes."
+                        f"Inconsistent metadata: HEAD reported {total} bytes, "
+                        f"but Content-Range reported {range_total} bytes."
                     )
                 total = range_total
             else:
@@ -1027,7 +1027,7 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
             peek = next(probe.iter_content(chunk_size=4096), b"") or b""
             blocked, reason = is_block_response(probe, peek)
             if blocked:
-                raise ServerBlockedError(f"CDN/WAF bloqueou a requisição ({reason}).")
+                raise ServerBlockedError(f"CDN/WAF blocked the request ({reason}).")
             probe.raise_for_status()
             raise RuntimeError(f"Unexpected HTTP status on range probe: {probe.status_code}")
 
@@ -1038,17 +1038,17 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
         peek = next(iterator, b"") or b""
         blocked, reason = is_block_response(probe, peek)
         if blocked:
-            raise RuntimeError(f"Servidor retornou uma página de bloqueio/desafio ({reason}); download não iniciado.")
+            raise RuntimeError(f"Server returned a block/challenge page ({reason}); download not started.")
     finally:
         if probe is not None:
             probe.close()
 
     if total <= 0:
-        raise RuntimeError("O servidor não informou o tamanho do arquivo (Content-Length/Content-Range).")
+        raise RuntimeError("The server did not report the file size (Content-Length/Content-Range).")
 
     log.info(
         f"HEAD/probe {_safe_url_for_log(url)} -> {total/1e9:.2f} GB | "
-        f"Range verificado={accepts_range} | type={ctype}"
+        f"Range verified={accepts_range} | type={ctype}"
     )
     return ServerInfo(total_bytes=total, accepts_range=accepts_range,
                       suggested_name=name, content_type=ctype)
@@ -1076,6 +1076,30 @@ def _is_dns_error(error: BaseException) -> bool:
             or "temporary failure in name resolution" in text)
 
 
+def _preallocate(f, size: int) -> None:
+    size = int(size)
+    f.flush()
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+            k32.SetEndOfFile.restype = wintypes.BOOL
+            f.seek(size)
+            if k32.SetEndOfFile(wintypes.HANDLE(msvcrt.get_osfhandle(f.fileno()))):
+                f.seek(0)
+                return
+            _EARLY_LOG.warning(
+                f"SetEndOfFile failed (error {ctypes.get_last_error()}); falling back to truncate()."
+            )
+        except Exception as e:
+            _EARLY_LOG.warning(f"Fast preallocation unavailable ({e}); falling back to truncate().")
+    f.seek(0)
+    f.truncate(size)
+
+
 def _hash_file_region(file_name: str, start: int, length: int) -> str:
     digest = hashlib.sha256()
     remaining = int(length)
@@ -1084,7 +1108,7 @@ def _hash_file_region(file_name: str, start: int, length: int) -> str:
         while remaining:
             block = source.read(min(4 * 1024 * 1024, remaining))
             if not block:
-                raise OSError(f"arquivo parcial/truncado ao validar bytes em {start}")
+                raise OSError(f"partial/truncated file while validating bytes at {start}")
             digest.update(block)
             remaining -= len(block)
     return digest.hexdigest()
@@ -1132,13 +1156,13 @@ def worker(
                         while remaining_prefix:
                             block = existing.read(min(CHUNK_SIZE, remaining_prefix))
                             if not block:
-                                raise OSError("prefixo de retomada truncado")
+                                raise OSError("truncated resume prefix")
                             digest.update(block)
                             remaining_prefix -= len(block)
                     if chunk.sha256 and digest.hexdigest() != chunk.sha256:
-                        raise OSError("SHA-256 do prefixo salvo não confere")
+                        raise OSError("saved prefix SHA-256 does not match")
                 except OSError as e:
-                    log.warning(f"[W{worker_id:02d}] prefixo da parte {chunk.index} inválido; reiniciando a parte: {e}")
+                    log.warning(f"[W{worker_id:02d}] invalid prefix for part {chunk.index}; restarting part: {e}")
                     with state._lock:
                         state._bytes_done = max(0, state._bytes_done - chunk.bytes_done)
                         chunk.bytes_done = 0
@@ -1192,7 +1216,7 @@ def worker(
                     if range_mode:
                         if response.status_code == 200:
                             raise RangeProtocolError(
-                                "Servidor ignorou Range (HTTP 200); alternando para download sequencial seguro."
+                                "Server ignored Range (HTTP 200); switching to safe sequential download."
                             )
                         if response.status_code != 206:
                             if response.status_code >= 400:
@@ -1200,18 +1224,18 @@ def worker(
                                 blocked, reason = is_block_response(response, error_peek)
                                 if blocked:
                                     raise ServerBlockedError(
-                                        f"CDN/WAF bloqueou o pedaço {chunk.index} ({reason})."
+                                        f"CDN/WAF blocked part {chunk.index} ({reason})."
                                     )
                             response.raise_for_status()
-                            raise RuntimeError(f"HTTP inesperado para Range: {response.status_code}")
+                            raise RuntimeError(f"Unexpected HTTP status for Range: {response.status_code}")
                         content_range = _parse_content_range(response.headers.get("Content-Range", ""))
                         if (content_range is None
                                 or content_range[0] != start
                                 or content_range[1] != chunk.end
                                 or content_range[2] != state.total_bytes):
                             raise RangeProtocolError(
-                                f"Content-Range inválido para o pedaço {chunk.index}: "
-                                f"{response.headers.get('Content-Range', '<ausente>')}"
+                                f"Invalid Content-Range for part {chunk.index}: "
+                                f"{response.headers.get('Content-Range', '<missing>')}"
                             )
                     else:
                         if response.status_code != 200:
@@ -1220,24 +1244,24 @@ def worker(
                                 blocked, reason = is_block_response(response, error_peek)
                                 if blocked:
                                     raise ServerBlockedError(
-                                        f"CDN/WAF bloqueou o download ({reason})."
+                                        f"CDN/WAF blocked the download ({reason})."
                                     )
                             response.raise_for_status()
-                            raise RuntimeError(f"HTTP inesperado no download sequencial: {response.status_code}")
+                            raise RuntimeError(f"Unexpected HTTP status in sequential download: {response.status_code}")
 
                     content_length = response.headers.get("Content-Length")
                     if content_length:
                         try:
                             if int(content_length) != expected_bytes:
                                 raise RangeProtocolError(
-                                    f"Content-Length inconsistente: esperado {expected_bytes}, recebido {content_length}."
+                                    f"Inconsistent Content-Length: expected {expected_bytes}, received {content_length}."
                                 )
                         except ValueError:
                             pass
 
                     blocked, reason = is_block_response(response)
                     if blocked:
-                        raise RuntimeError(f"CDN/WAF retornou desafio: {reason}")
+                        raise RuntimeError(f"CDN/WAF returned a challenge: {reason}")
 
                     with open(state.file_name, "r+b", buffering=0) as output:
                         output.seek(write_pos)
@@ -1251,7 +1275,7 @@ def worker(
                                 output.seek(write_pos)
                                 written = output.write(payload)
                             if written != len(payload):
-                                raise OSError(f"gravação incompleta no disco: {written}/{len(payload)} bytes")
+                                raise OSError(f"incomplete disk write: {written}/{len(payload)} bytes")
                             write_pos += written
                             buffer.clear()
                             persist_progress(chunk, written, digest)
@@ -1265,7 +1289,7 @@ def worker(
                                 remaining = expected_bytes - bytes_in_response
                                 if len(data) > remaining:
                                     raise RangeProtocolError(
-                                        f"Servidor enviou bytes além do intervalo solicitado no pedaço {chunk.index}."
+                                        f"Server sent bytes beyond the requested range in part {chunk.index}."
                                     )
                                 bytes_in_response += len(data)
                                 digest.update(data)
@@ -1286,7 +1310,7 @@ def worker(
                         raise stream_error
                     if bytes_in_response != expected_bytes:
                         raise IncompleteDownloadError(
-                            f"Conexão terminou antes do esperado: {bytes_in_response}/{expected_bytes} bytes."
+                            f"Connection ended earlier than expected: {bytes_in_response}/{expected_bytes} bytes."
                         )
 
                     if chunk.bytes_done == chunk.size:
@@ -1311,13 +1335,13 @@ def worker(
                 except requests.exceptions.SSLError as e:
                     message = _redact_error(e, state.url)
                     hint = (
-                        "Verificação SSL falhou. O RAPID não desativa a validação do certificado. "
-                        "Instale/atualize o certificado raiz do antivírus/proxy no sistema ou configure "
-                        "REQUESTS_CA_BUNDLE/SSL_CERT_FILE com o certificado CA correto."
+                        "SSL verification failed. RAPID does not disable certificate validation. "
+                        "Install/update the antivirus/proxy root certificate in the system or configure "
+                        "REQUESTS_CA_BUNDLE/SSL_CERT_FILE with the correct CA certificate."
                     )
                     with state._lock:
                         state.fatal_error = f"SSL: {message}"
-                    log.error(f"[W{worker_id:02d}] SSL no pedaço {chunk.index}: {message}. {hint}")
+                    log.error(f"[W{worker_id:02d}] SSL error on part {chunk.index}: {message}. {hint}")
                     abort_event.set()
                     break
                 except requests.exceptions.RequestException as e:
@@ -1326,28 +1350,28 @@ def worker(
                         with state._lock:
                             state.dns_errors += 1
                             dns_failures = state.dns_errors
-                        log.warning(f"[W{worker_id:02d}] DNS no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                        log.warning(f"[W{worker_id:02d}] DNS error on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                         
                         
                         if dns_failures >= min(4, max(2, state.n_workers // 2)):
                             with state._lock:
-                                state.fatal_error = "DNS: o host do servidor não está sendo resolvido pelo sistema."
+                                state.fatal_error = "DNS: the server host is not being resolved by the system."
                             abort_event.set()
                     elif isinstance(e, requests.exceptions.Timeout):
-                        log.warning(f"[W{worker_id:02d}] timeout no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                        log.warning(f"[W{worker_id:02d}] timeout on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                     else:
-                        log.warning(f"[W{worker_id:02d}] conexão no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                        log.warning(f"[W{worker_id:02d}] connection error on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                     if attempts < MAX_RETRIES:
                         _backoff(attempts, stop_event=stop_event)
                 except OSError as e:
                     with state._lock:
-                        state.fatal_error = f"Disco: {e}"
-                    log.error(f"[W{worker_id:02d}] falha real de gravação no disco, pedaço {chunk.index}: {e}")
+                        state.fatal_error = f"Disk: {e}"
+                    log.error(f"[W{worker_id:02d}] real disk write failure, part {chunk.index}: {e}")
                     abort_event.set()
                     break
                 except Exception as e:
                     message = _redact_error(e, state.url)
-                    log.warning(f"[W{worker_id:02d}] erro no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                    log.warning(f"[W{worker_id:02d}] error on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                     if attempts < MAX_RETRIES:
                         _backoff(attempts, stop_event=stop_event)
                 finally:
@@ -2175,7 +2199,7 @@ class RapidGUI(tk.Tk):
             return
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            messagebox.showwarning(self.tr.t("app_title"), "Informe uma URL HTTP ou HTTPS válida.")
+            messagebox.showwarning(self.tr.t("app_title"), "Enter a valid HTTP or HTTPS URL.")
             return
 
         self.btn_verify.configure(state="disabled")
@@ -2220,7 +2244,7 @@ class RapidGUI(tk.Tk):
             return
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            messagebox.showwarning(self.tr.t("app_title"), "Informe uma URL HTTP ou HTTPS válida.")
+            messagebox.showwarning(self.tr.t("app_title"), "Enter a valid HTTP or HTTPS URL.")
             return
 
         raw_filename = self.filename_var.get().strip()
@@ -2233,7 +2257,7 @@ class RapidGUI(tk.Tk):
         if target_path.exists() and target_path.is_dir():
             messagebox.showwarning(
                 self.tr.t("app_title"),
-                "O destino informado é uma pasta. Escolha um nome de arquivo para salvar o download.",
+                "The specified destination is a folder. Choose a file name to save the download.",
             )
             return
         if target_path.exists():
@@ -2252,12 +2276,12 @@ class RapidGUI(tk.Tk):
                         if not candidate.exists() and not _state_path(str(candidate)).exists():
                             target_path = candidate
                             file_name = str(candidate)
-                            self.log.info(f"Arquivo já existia; novo destino selecionado: {candidate.name}")
+                            self.log.info(f"File already existed; new destination selected: {candidate.name}")
                             break
                         index += 1
                 elif not messagebox.askyesno(
                     self.tr.t("app_title"),
-                    f"O arquivo já existe e não há retomada válida para esta URL:\n{file_name}\n\nDeseja sobrescrevê-lo?",
+                    f"The file already exists and there is no valid resume state for this URL:\n{file_name}\n\nDo you want to overwrite it?",
                 ):
                     return
         self._set_filename_auto(Path(file_name).name if auto_name else file_name)
@@ -2393,13 +2417,13 @@ class RapidGUI(tk.Tk):
                             suggested_path = parent / f"{stem} ({index}){suffix}"
                             index += 1
                         self.log.info(
-                            f"Nome sugerido já existe; destino alternativo: {suggested_path.name}"
+                            f"Suggested name already exists; alternative destination: {suggested_path.name}"
                         )
                 file_name = str(suggested_path.resolve())
                 self.after(0, lambda fn=Path(file_name).name: self._set_filename_auto(fn))
 
             if info.total_bytes <= 0:
-                raise RuntimeError("O servidor não informou um tamanho válido para o arquivo.")
+                raise RuntimeError("The server did not report a valid file size.")
 
             use_range = bool(info.accepts_range)
             if use_range:
@@ -2441,14 +2465,14 @@ class RapidGUI(tk.Tk):
                             )
                             if actual_digest != resumed_chunk.sha256:
                                 self.log.warning(
-                                    f"Parte {resumed_chunk.index} falhou na verificação SHA-256; será baixada novamente."
+                                    f"Part {resumed_chunk.index} failed SHA-256 verification; it will be downloaded again."
                                 )
                                 resumed_chunk.done = False
                                 resumed_chunk.bytes_done = 0
                                 resumed_chunk.sha256 = ""
                     resumed = True
                 except Exception as resume_error:
-                    self.log.warning(f"Estado de retomada inválido; reiniciando: {resume_error}")
+                    self.log.warning(f"Invalid resume state; restarting: {resume_error}")
                     chunks = fresh_chunks
             else:
                 chunks = fresh_chunks
@@ -2472,31 +2496,34 @@ class RapidGUI(tk.Tk):
                     free_bytes = shutil.disk_usage(target_parent).free
                     if free_bytes < info.total_bytes:
                         raise OSError(
-                            f"Espaço insuficiente: arquivo requer {human_size(info.total_bytes)}, "
-                            f"mas há {human_size(free_bytes)} livres."
+                            f"Insufficient space: file requires {human_size(info.total_bytes)}, "
+                            f"but only {human_size(free_bytes)} free."
                         )
                     if use_range:
+                        self.log.info(f"Reserving {human_size(info.total_bytes)} on disk…")
+                        _t0 = time.monotonic()
                         with open(file_name, "wb") as f:
-                            f.truncate(info.total_bytes)
+                            _preallocate(f, info.total_bytes)
+                        self.log.info(f"File reserved in {time.monotonic() - _t0:.1f}s")
                     else:
                         with open(file_name, "wb"):
                             pass
                 except OSError as e:
-                    raise OSError(f"Não foi possível criar o arquivo de destino: {e}") from e
+                    raise OSError(f"Could not create the destination file: {e}") from e
                 if use_range:
                     save_state(self.state)
             else:
                 save_state(self.state)
                 done_count = sum(1 for c in chunks if c.done)
                 self.log.info(
-                    f"Retomando '{Path(file_name).name}': {done_count}/{len(chunks)} partes completas "
-                    f"({human_size(self.state.bytes_downloaded)} de {human_size(info.total_bytes)})."
+                    f"Resuming '{Path(file_name).name}': {done_count}/{len(chunks)} parts complete "
+                    f"({human_size(self.state.bytes_downloaded)} of {human_size(info.total_bytes)})."
                 )
 
             self.log.info(
-                f"Iniciando '{Path(file_name).name}': {len(chunks)} partes, "
-                f"{human_size(part_size_used)} por parte, {n_workers} worker(s), "
-                f"Range={'sim' if use_range else 'não'}"
+                f"Starting '{Path(file_name).name}': {len(chunks)} parts, "
+                f"{human_size(part_size_used)} per part, {n_workers} worker(s), "
+                f"Range={'yes' if use_range else 'no'}"
             )
 
             def run_workers(target_chunks: list[Chunk], workers: int, ranged: bool,
@@ -2524,7 +2551,7 @@ class RapidGUI(tk.Tk):
                             try:
                                 future.result()
                             except Exception as e:
-                                self.log.error(f"Worker terminou com erro inesperado: {_redact_error(e, url)}")
+                                self.log.error(f"Worker ended with unexpected error: {_redact_error(e, url)}")
                                 abort.set()
                 finally:
                     for worker_session in sessions:
@@ -2550,7 +2577,7 @@ class RapidGUI(tk.Tk):
             
             if self.state.range_error and use_range and not self.state.fatal_error:
                 reason = self.state.range_error
-                self.log.warning(f"Servidor não respeitou HTTP Range ({reason}); reiniciando sequencialmente.")
+                self.log.warning(f"Server did not honor HTTP Range ({reason}); restarting sequentially.")
                 clear_state(file_name)
                 with open(file_name, "wb"):
                     pass
@@ -2575,7 +2602,7 @@ class RapidGUI(tk.Tk):
             if self.state.fatal_error:
                 if use_range:
                     save_state(self.state)
-                self.log.error(f"Download interrompido por erro não recuperável: {self.state.fatal_error}")
+                self.log.error(f"Download stopped due to unrecoverable error: {self.state.fatal_error}")
                 self._finish(success=False)
                 return
 
@@ -2585,7 +2612,7 @@ class RapidGUI(tk.Tk):
                     save_state(self.state)
                 else:
                     clear_state(file_name)
-                self.log.error(f"Download incompleto: {len(failed)} parte(s) pendente(s): {failed[:10]}")
+                self.log.error(f"Incomplete download: {len(failed)} part(s) pending: {failed[:10]}")
                 self._finish(success=False)
                 return
 
@@ -2593,7 +2620,7 @@ class RapidGUI(tk.Tk):
             actual_size = final_path.stat().st_size
             if actual_size != info.total_bytes:
                 raise IOError(
-                    f"Tamanho final inválido: esperado {info.total_bytes} bytes, encontrado {actual_size}."
+                    f"Invalid final size: expected {info.total_bytes} bytes, found {actual_size}."
                 )
 
             with final_path.open("rb+") as final_file:
@@ -2613,7 +2640,7 @@ class RapidGUI(tk.Tk):
         except Exception as e:
             
             
-            self.log.error(f"Falha no download: {_friendly_network_error(e, url)}")
+            self.log.error(f"Download failed: {_friendly_network_error(e, url)}")
             if self.state is not None and self.state.file_name == file_name:
                 if self.state.range_error is None and self.state.fatal_error is None:
                     save_state(self.state)
