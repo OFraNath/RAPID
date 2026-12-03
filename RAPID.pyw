@@ -38,10 +38,7 @@ CONFIG_FILE = BASE_DIR / "config.cfg"
 
 
 class _FlushRotatingFileHandler(RotatingFileHandler):
-
     def emit(self, record: logging.LogRecord) -> None:
-        
-        
         super().emit(record)
         try:
             if self.stream:
@@ -273,7 +270,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-_caffeinate_proc = None  
+_caffeinate_proc = None
 
 
 def prevent_sleep(log: "logging.Logger") -> None:
@@ -340,6 +337,18 @@ WRITE_BUF_SIZE  = 1  * 1024 * 1024
 PROBE_RANGE_SIZE = 1023
 PROBE_SMALL_SIZE = 1023
 MAX_ROUNDS       = 3
+TUNE_START_CONNS   = 6
+TUNE_SMALL_FILE    = 64 * 1024 * 1024
+TUNE_SETTLE        = 3.0
+TUNE_WINDOW_MIN    = 6.0
+TUNE_WINDOW_MAX    = 20.0
+TUNE_MIN_BYTES     = 4 * 1024 * 1024
+TUNE_MIN_GAIN      = 1.08
+TUNE_MIN_NET_SHARE = 0.5
+TUNE_HOLD_START    = 60.0
+TUNE_HOLD_MAX      = 300.0
+TUNE_FAIL_COOLDOWN = 10.0
+TUNE_TOKEN_TIMEOUT = 120.0
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
@@ -358,7 +367,6 @@ CHALLENGE_DOMAINS = (
 
 
 class Translator:
-
     def __init__(self, languages_dir: Path, log: Optional[logging.Logger] = None):
         self.languages_dir = languages_dir
         self.log = log
@@ -476,7 +484,6 @@ CYCLE_KEYS = ["cycle_interval_ms", "cycle_step_deg"]
 
 
 class ThemeManager:
-
     def __init__(self, themes_dir: Path, log: Optional[logging.Logger] = None):
         self.themes_dir = themes_dir
         self.log = log
@@ -513,7 +520,6 @@ class ThemeManager:
             for ck in CYCLE_KEYS:
                 if ck in data:
                     try:
-
                         cycle_cfg[ck] = float(data[ck])
                     except Exception:
                         if self.log:
@@ -531,7 +537,6 @@ class ThemeManager:
                 return 0.299 * r + 0.587 * g + 0.114 * b
             except Exception:
                 return 0.0
-
 
         others = [c for c in self.catalogs.keys() if c not in ("light", "rgb")]
         others_sorted = sorted(others, key=lambda c: -_lum(c))
@@ -565,7 +570,6 @@ def load_app_config(log: Optional[logging.Logger] = None) -> dict[str, str]:
                     if val:
                         cfg[key] = val
             return cfg
-
 
         text = CONFIG_FILE.read_text(encoding="utf-8")
         if "=" in text and "[" not in text:
@@ -641,9 +645,9 @@ class DownloadState:
     range_error: Optional[str] = field(default=None, repr=False, compare=False)
     fatal_error: Optional[str] = field(default=None, repr=False, compare=False)
     dns_errors: int = field(default=0, repr=False, compare=False)
+    tuning: dict = field(default_factory=dict, repr=False, compare=False)
 
     def record_bytes(self, n: int) -> None:
-        
         with self._lock:
             self._bytes_done = max(0, self._bytes_done + int(n))
 
@@ -663,13 +667,10 @@ def _state_path(file_name: str) -> Path:
 def save_state(state: "DownloadState") -> None:
     path = _state_path(state.file_name)
     try:
-        
-        
         with state._lock:
             data = {
                 "version": 2,
-                
-                
+
                 "url_sha256": hashlib.sha256(state.url.encode("utf-8")).hexdigest(),
                 "file_name": state.file_name,
                 "total_bytes": state.total_bytes,
@@ -733,7 +734,7 @@ def _saved_state_matches(saved: Optional[dict], fresh_chunks: list[Chunk], url: 
             current_fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()
             if saved_fingerprint != current_fingerprint:
                 return False
-        elif saved.get("url") != url:  
+        elif saved.get("url") != url:
             return False
         if int(saved.get("total_bytes", -1)) != total_bytes:
             return False
@@ -802,8 +803,7 @@ def _redact_error(error: object, url: str) -> str:
     message = str(error)
     if url:
         message = message.replace(url, _safe_url_for_log(url))
-    
-    
+
     message = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?<query redacted>", message)
     message = re.sub(r"(?i)(url:\s*[^?\s]+)\?[^\s]+", r"\1?<query redacted>", message)
     return message
@@ -875,7 +875,6 @@ def make_session(log_backend: bool = True) -> requests.Session:
     if ca_bundle:
         session.verify = ca_bundle
 
-    
     adapter = HTTPAdapter(
         pool_connections=2,
         pool_maxsize=2,
@@ -919,17 +918,17 @@ def _friendly_network_error(error: BaseException, url: str) -> str:
     detail = _redact_error(error, url)
     if isinstance(error, requests.exceptions.SSLError):
         return (
-            "Falha na validação do certificado SSL. O RAPID mantém a verificação ativa; "
-            "confira a inspeção HTTPS do antivírus/proxy, instale a CA raiz confiável no sistema "
-            "ou configure REQUESTS_CA_BUNDLE/SSL_CERT_FILE. Detalhe: " + detail
+            "SSL certificate validation failed. RAPID keeps verification enabled; "
+            "check HTTPS inspection in your antivirus/proxy, install the trusted root CA in the system "
+            "or set REQUESTS_CA_BUNDLE/SSL_CERT_FILE. Detail: " + detail
         )
     if _is_dns_error(error):
         return (
-            f"Falha de DNS ao resolver o servidor {_safe_url_for_log(url)}. "
-            "Verifique DNS, VPN, proxy ou roteador. Detalhe: " + detail
+            f"DNS failure while resolving the server {_safe_url_for_log(url)}. "
+            "Check your DNS, VPN, proxy or router. Detail: " + detail
         )
     if isinstance(error, requests.exceptions.Timeout):
-        return "Tempo de conexão esgotado; verifique a estabilidade da rede. Detalhe: " + detail
+        return "Connection timed out; check your network stability. Detail: " + detail
     return detail
 
 
@@ -945,8 +944,8 @@ def _request_with_retries(session, method: str, url: str, log: logging.Logger, *
                 if attempt >= MAX_RETRIES:
                     response.raise_for_status()
                 log.warning(
-                    f"{method.upper()} recebeu HTTP {status} ({attempt}/{MAX_RETRIES}); "
-                    "tentando novamente."
+                    f"{method.upper()} received HTTP {status} ({attempt}/{MAX_RETRIES}); "
+                    "retrying."
                 )
                 response.close()
                 _backoff(attempt)
@@ -960,7 +959,7 @@ def _request_with_retries(session, method: str, url: str, log: logging.Logger, *
             if response is not None:
                 response.close()
             log.warning(
-                f"{method.upper()} falhou ({attempt}/{MAX_RETRIES}): "
+                f"{method.upper()} failed ({attempt}/{MAX_RETRIES}): "
                 f"{_friendly_network_error(e, url)}"
             )
             if attempt >= MAX_RETRIES:
@@ -972,7 +971,7 @@ def _request_with_retries(session, method: str, url: str, log: logging.Logger, *
 def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("URL inválida: informe um endereço HTTP ou HTTPS completo.")
+        raise ValueError("Invalid URL: enter a complete HTTP or HTTPS address.")
 
     head = None
     total = 0
@@ -1012,8 +1011,8 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
                 range_total = parsed_range[2]
                 if total and total != range_total:
                     raise RuntimeError(
-                        f"Metadata inconsistente: HEAD informou {total} bytes, "
-                        f"mas Content-Range informou {range_total} bytes."
+                        f"Inconsistent metadata: HEAD reported {total} bytes, "
+                        f"but Content-Range reported {range_total} bytes."
                     )
                 total = range_total
             else:
@@ -1026,7 +1025,7 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
             peek = next(probe.iter_content(chunk_size=4096), b"") or b""
             blocked, reason = is_block_response(probe, peek)
             if blocked:
-                raise ServerBlockedError(f"CDN/WAF bloqueou a requisição ({reason}).")
+                raise ServerBlockedError(f"CDN/WAF blocked the request ({reason}).")
             probe.raise_for_status()
             raise RuntimeError(f"Unexpected HTTP status on range probe: {probe.status_code}")
 
@@ -1037,17 +1036,17 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
         peek = next(iterator, b"") or b""
         blocked, reason = is_block_response(probe, peek)
         if blocked:
-            raise RuntimeError(f"Servidor retornou uma página de bloqueio/desafio ({reason}); download não iniciado.")
+            raise RuntimeError(f"Server returned a block/challenge page ({reason}); download not started.")
     finally:
         if probe is not None:
             probe.close()
 
     if total <= 0:
-        raise RuntimeError("O servidor não informou o tamanho do arquivo (Content-Length/Content-Range).")
+        raise RuntimeError("The server did not report the file size (Content-Length/Content-Range).")
 
     log.info(
         f"HEAD/probe {_safe_url_for_log(url)} -> {total/1e9:.2f} GB | "
-        f"Range verificado={accepts_range} | type={ctype}"
+        f"Range verified={accepts_range} | type={ctype}"
     )
     return ServerInfo(total_bytes=total, accepts_range=accepts_range,
                       suggested_name=name, content_type=ctype)
@@ -1083,7 +1082,7 @@ def _hash_file_region(file_name: str, start: int, length: int) -> str:
         while remaining:
             block = source.read(min(4 * 1024 * 1024, remaining))
             if not block:
-                raise OSError(f"arquivo parcial/truncado ao validar bytes em {start}")
+                raise OSError(f"partial/truncated file while validating bytes at {start}")
             digest.update(block)
             remaining -= len(block)
     return digest.hexdigest()
@@ -1126,7 +1125,6 @@ def worker(
             chunk_complete = bool(chunk.done and chunk.bytes_done == chunk.size)
             digest = hashlib.sha256()
             if chunk.bytes_done and not chunk.done:
-                
                 try:
                     remaining_prefix = chunk.bytes_done
                     with open(state.file_name, "rb") as existing:
@@ -1134,13 +1132,13 @@ def worker(
                         while remaining_prefix:
                             block = existing.read(min(CHUNK_SIZE, remaining_prefix))
                             if not block:
-                                raise OSError("prefixo de retomada truncado")
+                                raise OSError("truncated resume prefix")
                             digest.update(block)
                             remaining_prefix -= len(block)
                     if chunk.sha256 and digest.hexdigest() != chunk.sha256:
-                        raise OSError("SHA-256 do prefixo salvo não confere")
+                        raise OSError("saved prefix SHA-256 mismatch")
                 except OSError as e:
-                    log.warning(f"[W{worker_id:02d}] prefixo da parte {chunk.index} inválido; reiniciando a parte: {e}")
+                    log.warning(f"[W{worker_id:02d}] invalid prefix for part {chunk.index}; restarting the part: {e}")
                     with state._lock:
                         state._bytes_done = max(0, state._bytes_done - chunk.bytes_done)
                         chunk.bytes_done = 0
@@ -1151,7 +1149,6 @@ def worker(
                 if stop_event.is_set() or abort_event.is_set():
                     break
 
-                
                 if not range_mode and chunk.bytes_done:
                     with state._lock:
                         state._bytes_done = max(0, state._bytes_done - chunk.bytes_done)
@@ -1194,7 +1191,7 @@ def worker(
                     if range_mode:
                         if response.status_code == 200:
                             raise RangeProtocolError(
-                                "Servidor ignorou Range (HTTP 200); alternando para download sequencial seguro."
+                                "Server ignored Range (HTTP 200); switching to safe sequential download."
                             )
                         if response.status_code != 206:
                             if response.status_code >= 400:
@@ -1202,18 +1199,18 @@ def worker(
                                 blocked, reason = is_block_response(response, error_peek)
                                 if blocked:
                                     raise ServerBlockedError(
-                                        f"CDN/WAF bloqueou o pedaço {chunk.index} ({reason})."
+                                        f"CDN/WAF blocked part {chunk.index} ({reason})."
                                     )
                             response.raise_for_status()
-                            raise RuntimeError(f"HTTP inesperado para Range: {response.status_code}")
+                            raise RuntimeError(f"Unexpected HTTP status for Range: {response.status_code}")
                         content_range = _parse_content_range(response.headers.get("Content-Range", ""))
                         if (content_range is None
                                 or content_range[0] != start
                                 or content_range[1] != chunk.end
                                 or content_range[2] != state.total_bytes):
                             raise RangeProtocolError(
-                                f"Content-Range inválido para o pedaço {chunk.index}: "
-                                f"{response.headers.get('Content-Range', '<ausente>')}"
+                                f"Invalid Content-Range for part {chunk.index}: "
+                                f"{response.headers.get('Content-Range', '<missing>')}"
                             )
                     else:
                         if response.status_code != 200:
@@ -1222,24 +1219,24 @@ def worker(
                                 blocked, reason = is_block_response(response, error_peek)
                                 if blocked:
                                     raise ServerBlockedError(
-                                        f"CDN/WAF bloqueou o download ({reason})."
+                                        f"CDN/WAF blocked the download ({reason})."
                                     )
                             response.raise_for_status()
-                            raise RuntimeError(f"HTTP inesperado no download sequencial: {response.status_code}")
+                            raise RuntimeError(f"Unexpected HTTP status in sequential download: {response.status_code}")
 
                     content_length = response.headers.get("Content-Length")
                     if content_length:
                         try:
                             if int(content_length) != expected_bytes:
                                 raise RangeProtocolError(
-                                    f"Content-Length inconsistente: esperado {expected_bytes}, recebido {content_length}."
+                                    f"Inconsistent Content-Length: expected {expected_bytes}, received {content_length}."
                                 )
                         except ValueError:
                             pass
 
                     blocked, reason = is_block_response(response)
                     if blocked:
-                        raise RuntimeError(f"CDN/WAF retornou desafio: {reason}")
+                        raise RuntimeError(f"CDN/WAF returned a challenge: {reason}")
 
                     with open(state.file_name, "r+b", buffering=0) as output:
                         output.seek(write_pos)
@@ -1253,7 +1250,7 @@ def worker(
                                 output.seek(write_pos)
                                 written = output.write(payload)
                             if written != len(payload):
-                                raise OSError(f"gravação incompleta no disco: {written}/{len(payload)} bytes")
+                                raise OSError(f"incomplete disk write: {written}/{len(payload)} bytes")
                             write_pos += written
                             buffer.clear()
                             persist_progress(chunk, written, digest)
@@ -1267,7 +1264,7 @@ def worker(
                                 remaining = expected_bytes - bytes_in_response
                                 if len(data) > remaining:
                                     raise RangeProtocolError(
-                                        f"Servidor enviou bytes além do intervalo solicitado no pedaço {chunk.index}."
+                                        f"Server sent bytes beyond the requested range in part {chunk.index}."
                                     )
                                 bytes_in_response += len(data)
                                 digest.update(data)
@@ -1277,8 +1274,6 @@ def worker(
                         except Exception as e:
                             stream_error = e
                         finally:
-                            
-                            
                             flush_buffer()
 
                     if stop_event.is_set() or abort_event.is_set():
@@ -1288,7 +1283,7 @@ def worker(
                         raise stream_error
                     if bytes_in_response != expected_bytes:
                         raise IncompleteDownloadError(
-                            f"Conexão terminou antes do esperado: {bytes_in_response}/{expected_bytes} bytes."
+                            f"Connection ended early: {bytes_in_response}/{expected_bytes} bytes."
                         )
 
                     if chunk.bytes_done == chunk.size:
@@ -1313,13 +1308,13 @@ def worker(
                 except requests.exceptions.SSLError as e:
                     message = _redact_error(e, state.url)
                     hint = (
-                        "Verificação SSL falhou. O RAPID não desativa a validação do certificado. "
-                        "Instale/atualize o certificado raiz do antivírus/proxy no sistema ou configure "
-                        "REQUESTS_CA_BUNDLE/SSL_CERT_FILE com o certificado CA correto."
+                        "SSL verification failed. RAPID does not disable certificate validation. "
+                        "Install/update the antivirus/proxy root certificate in the system or set "
+                        "REQUESTS_CA_BUNDLE/SSL_CERT_FILE to the correct CA certificate."
                     )
                     with state._lock:
                         state.fatal_error = f"SSL: {message}"
-                    log.error(f"[W{worker_id:02d}] SSL no pedaço {chunk.index}: {message}. {hint}")
+                    log.error(f"[W{worker_id:02d}] SSL error on part {chunk.index}: {message}. {hint}")
                     abort_event.set()
                     break
                 except requests.exceptions.RequestException as e:
@@ -1328,28 +1323,27 @@ def worker(
                         with state._lock:
                             state.dns_errors += 1
                             dns_failures = state.dns_errors
-                        log.warning(f"[W{worker_id:02d}] DNS no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
-                        
-                        
+                        log.warning(f"[W{worker_id:02d}] DNS error on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
+
                         if dns_failures >= min(4, max(2, state.n_workers // 2)):
                             with state._lock:
-                                state.fatal_error = "DNS: o host do servidor não está sendo resolvido pelo sistema."
+                                state.fatal_error = "DNS: the server host cannot be resolved by the system."
                             abort_event.set()
                     elif isinstance(e, requests.exceptions.Timeout):
-                        log.warning(f"[W{worker_id:02d}] timeout no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                        log.warning(f"[W{worker_id:02d}] timeout on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                     else:
-                        log.warning(f"[W{worker_id:02d}] conexão no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                        log.warning(f"[W{worker_id:02d}] connection error on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                     if attempts < MAX_RETRIES:
                         _backoff(attempts, stop_event=stop_event)
                 except OSError as e:
                     with state._lock:
-                        state.fatal_error = f"Disco: {e}"
-                    log.error(f"[W{worker_id:02d}] falha real de gravação no disco, pedaço {chunk.index}: {e}")
+                        state.fatal_error = f"Disk: {e}"
+                    log.error(f"[W{worker_id:02d}] real disk write failure on part {chunk.index}: {e}")
                     abort_event.set()
                     break
                 except Exception as e:
                     message = _redact_error(e, state.url)
-                    log.warning(f"[W{worker_id:02d}] erro no pedaço {chunk.index}, tentativa {attempts}/{MAX_RETRIES}: {message}")
+                    log.warning(f"[W{worker_id:02d}] error on part {chunk.index}, attempt {attempts}/{MAX_RETRIES}: {message}")
                     if attempts < MAX_RETRIES:
                         _backoff(attempts, stop_event=stop_event)
                 finally:
@@ -1383,7 +1377,6 @@ def human_size(n: float) -> str:
 
 
 class _Tooltip:
-
     def __init__(self, widget, text_var):
         self.widget = widget
         self.text_var = text_var
@@ -1424,9 +1417,7 @@ class _Tooltip:
 
 
 class _ChunkScheduler:
-
-    def __init__(self, n_threads: int, log: logging.Logger, log_q, tr: "Translator",
-                 start_limit: Optional[int] = None, bytes_fn=None):
+    def __init__(self, n_threads: int, log: logging.Logger, log_q, tr: "Translator"):
         self.cv = threading.Condition()
         self.entries: list = []
         self.closed = False
@@ -1434,61 +1425,51 @@ class _ChunkScheduler:
         self.log_q = log_q
         self.tr = tr
         self.cap = max(1, n_threads)
-        self.base = max(1, min(start_limit or self.cap, self.cap))
-        self.limit = self.base
         self.running = 0
-        self.bytes_fn = bytes_fn
+        self.prober: Optional[dict] = None
+        self.seen: dict = {}
+        self._ctl_stop = threading.Event()
         self.threads = [
             threading.Thread(target=self._loop, args=(i,), name=f"RAPID-sched-{i}", daemon=True)
             for i in range(self.cap)
         ]
         for t in self.threads:
             t.start()
-        if bytes_fn is not None and self.cap > self.base:
-            threading.Thread(target=self._control, name="RAPID-sched-ctl", daemon=True).start()
+        threading.Thread(target=self._control, name="RAPID-sched-ctl", daemon=True).start()
 
-    def _control(self) -> None:
-        prev_bytes = self.bytes_fn()
-        prev_t = time.monotonic()
-        last_speed = 0.0
-        while True:
-            with self.cv:
-                if self.closed:
-                    return
-                self.cv.wait(4.0)
-                if self.closed:
-                    return
-                demand = sum(len(e["pending"]) + e["active"] for e in self.entries)
-                limit = self.limit
-            now = time.monotonic()
-            cur = self.bytes_fn()
-            speed = max(0, cur - prev_bytes) / max(1e-6, now - prev_t)
-            prev_bytes, prev_t = cur, now
-            new = limit
-            if demand > limit:
-                if speed >= last_speed * 1.05:
-                    new = min(self.cap, limit + 2)
-                elif speed < last_speed * 0.85:
-                    new = max(self.base, limit - 2)
-            if new != limit:
-                with self.cv:
-                    self.limit = new
-                    self.cv.notify_all()
-                self.log.info(self.tr.t("log_batch_conn_adjusted", old=limit, new=new, speed=f"{speed / 1e6:.1f}"))
-            last_speed = speed
-
-    def submit(self, state, chunks, ranged, file_lock, abort, stop) -> dict:
+    def submit(self, state, chunks, ranged, file_lock, abort, stop, order: int = 0) -> dict:
+        t = state.tuning
+        ceiling = max(1, min(int(state.n_workers), self.cap))
+        if not t:
+            parts = max(1, len(state.chunks))
+            start = max(1, min(ceiling, parts, TUNE_START_CONNS))
+            t.update(
+                target=start, ceiling=ceiling, phase="wait", probe=False,
+                fixed=(not ranged) or state.total_bytes < TUNE_SMALL_FILE or ceiling <= start,
+                base_target=start, base_speed=0.0, base_agg=0.0, hold_until=0.0, hold_len=TUNE_HOLD_START,
+                settle_until=0.0, w_start=None, w_bytes=0, w_agg=0, tok_at=0.0, cut_at=-1e9, locks=0,
+            )
+        else:
+            if t["probe"]:
+                t["target"] = t["base_target"]
+            t["phase"] = "wait" if not t["fixed"] else t["phase"]
+            t["probe"] = False
+            t["w_start"] = None
         entry = {
             "state": state, "pending": list(chunks), "ranged": ranged, "file_lock": file_lock,
             "abort": abort, "stop": stop, "active": 0, "remaining": len(chunks),
-            "evt": threading.Event(),
+            "evt": threading.Event(), "tune": t, "order": order,
+            "name": Path(state.file_name).name,
         }
         with self.cv:
+            self.seen[id(state)] = state
             self.entries.append(entry)
+            self.entries.sort(key=lambda x: x["order"])
             self.cv.notify_all()
         return entry
 
     def close(self) -> None:
+        self._ctl_stop.set()
         with self.cv:
             self.closed = True
             for e in list(self.entries):
@@ -1500,24 +1481,172 @@ class _ChunkScheduler:
     def _finish_if_done(self, e: dict) -> None:
         if e["remaining"] <= 0 and e in self.entries:
             self.entries.remove(e)
+            if self.prober is e:
+                self.prober = None
             e["evt"].set()
+
+    def _total_bytes(self) -> int:
+        return sum(s.bytes_downloaded for s in list(self.seen.values()))
+
+    def _useful_max(self, e: dict, t: dict) -> int:
+        return max(1, min(t["ceiling"], len(e["state"].chunks), e["active"] + len(e["pending"])))
+
+    def _next_target(self, e: dict, t: dict) -> int:
+        cur = t["target"]
+        grow = max(1, cur // 4) if t["locks"] else max(2, (cur + 1) // 2)
+        return min(cur + grow, self._useful_max(e, t))
+
+    def _lock_in(self, e: dict, t: dict, now: float, speed: float, announce: bool = True) -> None:
+        t["phase"] = "hold"
+        t["probe"] = False
+        t["w_start"] = None
+        if t["locks"] == 0 and announce:
+            self.log.info(self.tr.t(
+                "log_batch_file_locked", name=e["name"], conns=t["target"], speed=f"{speed / 1e6:.1f}",
+            ))
+        t["locks"] += 1
+        t["hold_until"] = now + t["hold_len"]
+        t["hold_len"] = min(TUNE_HOLD_MAX, t["hold_len"] * 2)
+        if self.prober is e:
+            self.prober = None
+
+    def _decide(self, e: dict, t: dict, speed: float, agg: float, now: float) -> None:
+        if t["probe"]:
+            base = t["base_speed"]
+            own_gain = speed - base
+            net_gain = agg - t["base_agg"]
+            if speed >= base * TUNE_MIN_GAIN and net_gain >= own_gain * TUNE_MIN_NET_SHARE:
+                self.log.info(self.tr.t(
+                    "log_batch_file_up", name=e["name"], old=t["base_target"], new=t["target"],
+                    before=f"{base / 1e6:.1f}", after=f"{speed / 1e6:.1f}",
+                ))
+            else:
+                t["target"] = t["base_target"]
+                self._lock_in(e, t, now, base)
+                return
+        t["base_target"] = t["target"]
+        t["base_speed"] = speed
+        t["base_agg"] = agg
+        nxt = self._next_target(e, t)
+        if nxt <= t["target"]:
+            self._lock_in(e, t, now, speed)
+            return
+        t["target"] = nxt
+        t["probe"] = True
+        t["settle_until"] = now + TUNE_SETTLE
+
+    def _tune(self, e: dict, now: float) -> bool:
+        t = e["tune"]
+        if t["fixed"]:
+            return False
+
+        if not e["pending"]:
+            if self.prober is e:
+                self.prober = None
+                t["phase"] = "hold"
+                t["probe"] = False
+                t["hold_until"] = now + t["hold_len"]
+            return False
+
+        if t["phase"] == "hold":
+            if now < t["hold_until"]:
+                return False
+            t["phase"] = "wait"
+
+        if t["phase"] == "wait":
+            if t["target"] >= self._useful_max(e, t):
+                t["phase"] = "hold"
+                t["hold_until"] = now + t["hold_len"]
+                return False
+            if self.prober is not None:
+                return False
+            self.prober = e
+            t["phase"] = "ramp"
+            t["probe"] = False
+            t["tok_at"] = now
+            t["w_start"] = None
+            t["settle_until"] = now + 1.0
+            return False
+
+        if t["phase"] != "ramp" or self.prober is not e:
+            return False
+
+        if now - t["tok_at"] > TUNE_TOKEN_TIMEOUT:
+            if t["probe"]:
+                t["target"] = t["base_target"]
+            self._lock_in(e, t, now, t["base_speed"], announce=False)
+            return True
+
+        if now < t["settle_until"] or e["active"] != t["target"]:
+            t["w_start"] = None
+            return False
+
+        st = e["state"]
+        if t["w_start"] is None:
+            t["w_start"] = now
+            t["w_bytes"] = st.bytes_downloaded
+            t["w_agg"] = self._total_bytes()
+            return False
+
+        elapsed = now - t["w_start"]
+        got = st.bytes_downloaded - t["w_bytes"]
+        need = max(TUNE_MIN_BYTES, 2 * 1024 * 1024 * t["target"])
+        if elapsed < TUNE_WINDOW_MIN or (got < need and elapsed < TUNE_WINDOW_MAX):
+            return False
+
+        t["w_start"] = None
+        elapsed = max(elapsed, 1e-6)
+        self._decide(e, t, got / elapsed, (self._total_bytes() - t["w_agg"]) / elapsed, now)
+        return True
+
+    def _on_failure(self, e: dict) -> None:
+        t = e["tune"]
+        now = time.monotonic()
+        if t["target"] <= 1 or now - t["cut_at"] < TUNE_FAIL_COOLDOWN:
+            return
+        old = t["target"]
+        new = max(1, old // 2)
+        t["target"] = new
+        t["cut_at"] = now
+        t["probe"] = False
+        t["w_start"] = None
+        t["phase"] = "hold"
+        t["hold_len"] = min(TUNE_HOLD_MAX, max(t["hold_len"], TUNE_HOLD_START) * 2)
+        t["hold_until"] = now + t["hold_len"]
+        if self.prober is e:
+            self.prober = None
+        self.log.info(self.tr.t("log_batch_file_cut", name=e["name"], old=old, new=new))
+
+    def _control(self) -> None:
+        while not self._ctl_stop.wait(1.0):
+            with self.cv:
+                if self.closed:
+                    return
+                changed = False
+                now = time.monotonic()
+                for e in list(self.entries):
+                    try:
+                        changed = self._tune(e, now) or changed
+                    except Exception as ex:
+                        self.log.debug(f"Batch tuner error: {ex}")
+                if changed:
+                    self.cv.notify_all()
 
     def _take(self):
         with self.cv:
             while not self.closed:
-                best = None
                 for e in list(self.entries):
                     if e["stop"].is_set() or e["abort"].is_set():
                         e["remaining"] -= len(e["pending"])
                         e["pending"].clear()
-                    if e["pending"] and (best is None or e["active"] < best["active"]):
-                        best = e
                     self._finish_if_done(e)
-                if best is not None and best["pending"] and self.running < self.limit:
-                    chunk = best["pending"].pop(0)
-                    best["active"] += 1
-                    self.running += 1
-                    return best, chunk
+                if self.running < self.cap:
+                    for e in self.entries:
+                        if e["pending"] and e["active"] < e["tune"]["target"]:
+                            chunk = e["pending"].pop(0)
+                            e["active"] += 1
+                            self.running += 1
+                            return e, chunk
                 self.cv.wait(0.5)
         return None
 
@@ -1544,6 +1673,9 @@ class _ChunkScheduler:
                         e["active"] -= 1
                         self.running -= 1
                         e["remaining"] -= 1
+                        if (not (chunk.done and chunk.bytes_done >= chunk.size)
+                                and not e["stop"].is_set() and not e["abort"].is_set()):
+                            self._on_failure(e)
                         self._finish_if_done(e)
                         self.cv.notify_all()
         finally:
@@ -1615,8 +1747,6 @@ class RapidGUI(tk.Tk):
         self.after(90, self._drain_log_buffer)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    
-
     def _build_ui(self):
         pad = {"padx": 6, "pady": 4}
 
@@ -1645,7 +1775,7 @@ class RapidGUI(tk.Tk):
         )
         theme_combo.pack(side="left", padx=(6, 0))
         theme_combo.bind("<<ComboboxSelected>>", self._on_theme_change)
-        
+
         self.theme_combo = theme_combo
         self._committed_theme = self.th.current
         self._theme_listbox = None
@@ -1812,8 +1942,6 @@ class RapidGUI(tk.Tk):
         line(x_left, y_bot, x_left + barb_len, y_bot + barb_drop, thick)
         return img
 
-    
-
     def _load_preferences(self) -> None:
         cfg = load_app_config(self.log)
 
@@ -1835,8 +1963,6 @@ class RapidGUI(tk.Tk):
                 self.tr.set_language(self.tr.autodetect())
         else:
             self.tr.set_language(self.tr.autodetect())
-
-    
 
     def _on_language_change(self, _event=None):
         name_to_code = {name: code for code, name in self._lang_codes}
@@ -1867,8 +1993,6 @@ class RapidGUI(tk.Tk):
         if self.info is None:
             self.info_var.set(self.tr.t("info_default"))
 
-    
-
     def _on_theme_change(self, _event=None):
         name_to_code = {name: code for code, name in self._theme_codes}
         code = name_to_code.get(self.theme_var.get(), DEFAULT_THEME)
@@ -1876,8 +2000,6 @@ class RapidGUI(tk.Tk):
         save_app_config(theme=code, log=self.log)
         self._committed_theme = code
         self._apply_theme()
-
-    
 
     def _preview_theme(self, code: str) -> None:
         if code not in self.th.catalogs:
@@ -1893,10 +2015,10 @@ class RapidGUI(tk.Tk):
             lb_path = f"{pop}.f.l"
             if str(self.tk.call("winfo", "exists", lb_path)) != "1":
                 return None
-            lb = tk.Listbox.__new__(tk.Listbox)  
-            lb.master = self  
-            lb._w = lb_path  
-            lb.tk = self.tk  
+            lb = tk.Listbox.__new__(tk.Listbox)
+            lb.master = self
+            lb._w = lb_path
+            lb.tk = self.tk
             return lb
         except Exception:
             pass
@@ -1907,10 +2029,10 @@ class RapidGUI(tk.Tk):
             pop = self.tk.call("ttk::combobox::PopdownWindow", str(self.theme_combo))
             if str(self.tk.call("winfo", "exists", pop)) != "1":
                 return None
-            w = tk.Toplevel.__new__(tk.Toplevel)  
-            w.master = self  
-            w._w = pop  
-            w.tk = self.tk  
+            w = tk.Toplevel.__new__(tk.Toplevel)
+            w.master = self
+            w._w = pop
+            w.tk = self.tk
             return w
         except Exception:
             return None
@@ -1918,10 +2040,9 @@ class RapidGUI(tk.Tk):
     def _hook_theme_listbox(self) -> None:
         lb = self._get_theme_listbox()
         if lb is None:
-
             self.after(40, self._hook_theme_listbox)
             return
-        lb_path = lb._w  
+        lb_path = lb._w
 
         hooked = getattr(self, "_theme_lb_hooked_paths", set())
         first_time = lb_path not in hooked
@@ -1929,13 +2050,12 @@ class RapidGUI(tk.Tk):
             try:
                 lb.bind("<Motion>", self._on_theme_listbox_hover, add="+")
             except Exception:
-
                 try:
                     self.tk.call("bind", lb_path, "<Motion>", f"+{self._on_theme_listbox_hover}")
                 except Exception:
                     pass
             hooked.add(lb_path)
-            self._theme_lb_hooked_paths = hooked  
+            self._theme_lb_hooked_paths = hooked
             self._theme_listbox = lb
 
             try:
@@ -1948,7 +2068,6 @@ class RapidGUI(tk.Tk):
         self._start_theme_preview_poll()
 
     def _on_theme_combo_keypress_hook(self, event=None) -> None:
-
         if event is not None and event.keysym in ("Up", "Down", "Next", "Prior", "Home", "End", "F4", "Alt_L", "Alt_R"):
             self.after(20, self._hook_theme_listbox)
 
@@ -1967,7 +2086,6 @@ class RapidGUI(tk.Tk):
             self._preview_theme(code)
 
     def _on_theme_key_preview(self, _event=None) -> None:
-
         self.after(10, self._do_theme_key_preview)
 
     def _do_theme_key_preview(self) -> None:
@@ -2002,8 +2120,6 @@ class RapidGUI(tk.Tk):
             self._apply_theme()
 
     def _on_theme_popdown_unmap(self, _event=None) -> None:
-
-
         pass
 
     def _start_theme_preview_poll(self) -> None:
@@ -2012,19 +2128,19 @@ class RapidGUI(tk.Tk):
     def _poll_theme_preview(self) -> None:
         try:
             pop = self._get_theme_popdown()
-            if pop is None or not pop.winfo_ismapped():  
+            if pop is None or not pop.winfo_ismapped():
                 return
             lb = self._get_theme_listbox()
             if lb is None:
                 return
 
             try:
-                if lb.size() == 0:  
+                if lb.size() == 0:
                     self.after(80, self._poll_theme_preview)
                     return
 
-                idx = lb.index("active")  
-                name = lb.get(idx)  
+                idx = lb.index("active")
+                name = lb.get(idx)
                 name_to_code = {name: code for code, name in self._theme_codes}
                 code = name_to_code.get(name)
                 if code and code != self.th.current:
@@ -2032,14 +2148,12 @@ class RapidGUI(tk.Tk):
             except Exception:
                 pass
 
-            if pop.winfo_ismapped():  
+            if pop.winfo_ismapped():
                 self.after(80, self._poll_theme_preview)
         except Exception:
             pass
 
     def _on_theme_focus_out(self, _event=None) -> None:
-
-
         def _check():
             try:
                 focused = self.focus_get()
@@ -2049,7 +2163,7 @@ class RapidGUI(tk.Tk):
 
             try:
                 focused_path = str(focused) if focused is not None else ""
-                lb_path = lb._w if lb is not None else ""  
+                lb_path = lb._w if lb is not None else ""
                 combo_path = str(self.theme_combo)
                 if focused_path in (combo_path, lb_path):
                     return
@@ -2162,8 +2276,6 @@ class RapidGUI(tk.Tk):
             bg=c["log_background_color"], fg=c["log_text_color"], insertbackground=c["log_text_color"],
         )
 
-    
-
     @staticmethod
     def _hsv_to_hex(h: float, s: float, v: float) -> str:
         h = (h % 360) / 360.0
@@ -2231,8 +2343,6 @@ class RapidGUI(tk.Tk):
 
         self._rgb_job = self.after(self._rgb_interval_ms, self._rgb_tick)
 
-    
-
     def _append_log(self, msg: str):
         c = self.th.colors()
         bg = c.get("log_background_color", "#000000")
@@ -2241,8 +2351,7 @@ class RapidGUI(tk.Tk):
         self.log_text.configure(state="normal")
         start_index = self.log_text.index("end-1c")
         self.log_text.insert("end", msg + "\n")
-        
-        
+
         try:
             line_count = int(self.log_text.index("end-1c").split(".")[0])
             if line_count > 3000:
@@ -2285,8 +2394,6 @@ class RapidGUI(tk.Tk):
         except Exception:
             pass
 
-    
-
     def _set_filename_auto(self, value: str) -> None:
         self._suppress_filename_trace = True
         try:
@@ -2321,7 +2428,7 @@ class RapidGUI(tk.Tk):
             return
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            messagebox.showwarning(self.tr.t("app_title"), "Informe uma URL HTTP ou HTTPS válida.")
+            messagebox.showwarning(self.tr.t("app_title"), "Enter a valid HTTP or HTTPS URL.")
             return
 
         self.btn_verify.configure(state="disabled")
@@ -2366,7 +2473,7 @@ class RapidGUI(tk.Tk):
             return
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            messagebox.showwarning(self.tr.t("app_title"), "Informe uma URL HTTP ou HTTPS válida.")
+            messagebox.showwarning(self.tr.t("app_title"), "Enter a valid HTTP or HTTPS URL.")
             return
 
         raw_filename = self.filename_var.get().strip()
@@ -2379,7 +2486,7 @@ class RapidGUI(tk.Tk):
         if target_path.exists() and target_path.is_dir():
             messagebox.showwarning(
                 self.tr.t("app_title"),
-                "O destino informado é uma pasta. Escolha um nome de arquivo para salvar o download.",
+                "The selected destination is a folder. Choose a file name to save the download.",
             )
             return
         if target_path.exists():
@@ -2398,12 +2505,12 @@ class RapidGUI(tk.Tk):
                         if not candidate.exists() and not _state_path(str(candidate)).exists():
                             target_path = candidate
                             file_name = str(candidate)
-                            self.log.info(f"Arquivo já existia; novo destino selecionado: {candidate.name}")
+                            self.log.info(f"File already existed; new destination selected: {candidate.name}")
                             break
                         index += 1
                 elif not messagebox.askyesno(
                     self.tr.t("app_title"),
-                    f"O arquivo já existe e não há retomada válida para esta URL:\n{file_name}\n\nDeseja sobrescrevê-lo?",
+                    f"The file already exists and there is no valid resume state for this URL:\n{file_name}\n\nOverwrite it?",
                 ):
                     return
         self._set_filename_auto(Path(file_name).name if auto_name else file_name)
@@ -2521,15 +2628,13 @@ class RapidGUI(tk.Tk):
             pass
         try:
             if sys.platform.startswith("win"):
-                os.startfile(LOG_FILE)  
+                os.startfile(LOG_FILE)
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(LOG_FILE)])
             else:
                 subprocess.Popen(["xdg-open", str(LOG_FILE)])
         except Exception as e:
             messagebox.showinfo(self.tr.t("log_file_title"), f"{LOG_FILE}\n\n{e}")
-
-    
 
     def _run_download(self, url: str, file_name: str, n_workers: int,
                       n_parts: int = 0, auto_name: bool = False):
@@ -2565,13 +2670,13 @@ class RapidGUI(tk.Tk):
                             suggested_path = parent / f"{stem} ({index}){suffix}"
                             index += 1
                         self.log.info(
-                            f"Nome sugerido já existe; destino alternativo: {suggested_path.name}"
+                            f"Suggested name already exists; using alternative destination: {suggested_path.name}"
                         )
                 file_name = str(suggested_path.resolve())
                 self.after(0, lambda fn=Path(file_name).name: self._set_filename_auto(fn))
 
             if info.total_bytes <= 0:
-                raise RuntimeError("O servidor não informou um tamanho válido para o arquivo.")
+                raise RuntimeError("The server did not report a valid file size.")
 
             use_range = bool(info.accepts_range)
             if use_range:
@@ -2586,8 +2691,6 @@ class RapidGUI(tk.Tk):
                     fresh_chunks.append(Chunk(index=len(fresh_chunks), start=offset, end=end))
                     offset = end + 1
             else:
-                
-                
                 part_size_used = info.total_bytes
                 fresh_chunks = [Chunk(index=0, start=0, end=info.total_bytes - 1)]
                 n_workers = 1
@@ -2604,8 +2707,7 @@ class RapidGUI(tk.Tk):
                         )
                         for c in saved["chunks"]
                     ]
-                    
-                    
+
                     for resumed_chunk in chunks:
                         if resumed_chunk.done:
                             actual_digest = _hash_file_region(
@@ -2613,14 +2715,14 @@ class RapidGUI(tk.Tk):
                             )
                             if actual_digest != resumed_chunk.sha256:
                                 self.log.warning(
-                                    f"Parte {resumed_chunk.index} falhou na verificação SHA-256; será baixada novamente."
+                                    f"Part {resumed_chunk.index} failed SHA-256 verification; it will be downloaded again."
                                 )
                                 resumed_chunk.done = False
                                 resumed_chunk.bytes_done = 0
                                 resumed_chunk.sha256 = ""
                     resumed = True
                 except Exception as resume_error:
-                    self.log.warning(f"Estado de retomada inválido; reiniciando: {resume_error}")
+                    self.log.warning(f"Invalid resume state; restarting: {resume_error}")
                     chunks = fresh_chunks
             else:
                 chunks = fresh_chunks
@@ -2644,8 +2746,8 @@ class RapidGUI(tk.Tk):
                     free_bytes = shutil.disk_usage(target_parent).free
                     if free_bytes < info.total_bytes:
                         raise OSError(
-                            f"Espaço insuficiente: arquivo requer {human_size(info.total_bytes)}, "
-                            f"mas há {human_size(free_bytes)} livres."
+                            f"Insufficient disk space: file requires {human_size(info.total_bytes)}, "
+                            f"but only {human_size(free_bytes)} is free."
                         )
                     if use_range:
                         _preallocate(file_name, info.total_bytes)
@@ -2653,21 +2755,21 @@ class RapidGUI(tk.Tk):
                         with open(file_name, "wb"):
                             pass
                 except OSError as e:
-                    raise OSError(f"Não foi possível criar o arquivo de destino: {e}") from e
+                    raise OSError(f"Could not create the destination file: {e}") from e
                 if use_range:
                     save_state(self.state)
             else:
                 save_state(self.state)
                 done_count = sum(1 for c in chunks if c.done)
                 self.log.info(
-                    f"Retomando '{Path(file_name).name}': {done_count}/{len(chunks)} partes completas "
-                    f"({human_size(self.state.bytes_downloaded)} de {human_size(info.total_bytes)})."
+                    f"Resuming '{Path(file_name).name}': {done_count}/{len(chunks)} parts complete "
+                    f"({human_size(self.state.bytes_downloaded)} of {human_size(info.total_bytes)})."
                 )
 
             self.log.info(
-                f"Iniciando '{Path(file_name).name}': {len(chunks)} partes, "
-                f"{human_size(part_size_used)} por parte, {n_workers} worker(s), "
-                f"Range={'sim' if use_range else 'não'}"
+                f"Starting '{Path(file_name).name}': {len(chunks)} parts, "
+                f"{human_size(part_size_used)} per part, {n_workers} worker(s), "
+                f"Range={'yes' if use_range else 'no'}"
             )
 
             def run_workers(target_chunks: list[Chunk], workers: int, ranged: bool,
@@ -2695,7 +2797,7 @@ class RapidGUI(tk.Tk):
                             try:
                                 future.result()
                             except Exception as e:
-                                self.log.error(f"Worker terminou com erro inesperado: {_redact_error(e, url)}")
+                                self.log.error(f"Worker ended with an unexpected error: {_redact_error(e, url)}")
                                 abort.set()
                 finally:
                     for worker_session in sessions:
@@ -2716,12 +2818,9 @@ class RapidGUI(tk.Tk):
                 self._finish(success=False)
                 return
 
-            
-            
-            
             if self.state.range_error and use_range and not self.state.fatal_error:
                 reason = self.state.range_error
-                self.log.warning(f"Servidor não respeitou HTTP Range ({reason}); reiniciando sequencialmente.")
+                self.log.warning(f"Server did not honor HTTP Range ({reason}); restarting sequentially.")
                 clear_state(file_name)
                 with open(file_name, "wb"):
                     pass
@@ -2746,7 +2845,7 @@ class RapidGUI(tk.Tk):
             if self.state.fatal_error:
                 if use_range:
                     save_state(self.state)
-                self.log.error(f"Download interrompido por erro não recuperável: {self.state.fatal_error}")
+                self.log.error(f"Download stopped by an unrecoverable error: {self.state.fatal_error}")
                 self._finish(success=False)
                 return
 
@@ -2756,7 +2855,7 @@ class RapidGUI(tk.Tk):
                     save_state(self.state)
                 else:
                     clear_state(file_name)
-                self.log.error(f"Download incompleto: {len(failed)} parte(s) pendente(s): {failed[:10]}")
+                self.log.error(f"Incomplete download: {len(failed)} part(s) pending: {failed[:10]}")
                 self._finish(success=False)
                 return
 
@@ -2764,7 +2863,7 @@ class RapidGUI(tk.Tk):
             actual_size = final_path.stat().st_size
             if actual_size != info.total_bytes:
                 raise IOError(
-                    f"Tamanho final inválido: esperado {info.total_bytes} bytes, encontrado {actual_size}."
+                    f"Invalid final size: expected {info.total_bytes} bytes, found {actual_size}."
                 )
 
             with final_path.open("rb+") as final_file:
@@ -2782,9 +2881,7 @@ class RapidGUI(tk.Tk):
             self._finish(success=True)
 
         except Exception as e:
-            
-            
-            self.log.error(f"Falha no download: {_friendly_network_error(e, url)}")
+            self.log.error(f"Download failed: {_friendly_network_error(e, url)}")
             if self.state is not None and self.state.file_name == file_name:
                 if self.state.range_error is None and self.state.fatal_error is None:
                     save_state(self.state)
@@ -2961,7 +3058,7 @@ class RapidGUI(tk.Tk):
                 job = {
                     "iid": f"j{i}", "url": u, "name": _safe_filename(Path(unquote(urlparse(u).path)).name) or "download",
                     "total": 0, "done": 0, "status": self.tr.t("batch_st_queued"), "finished": False, "ok": False,
-                    "state": None, "stop": threading.Event(),
+                    "state": None, "stop": threading.Event(), "order": i,
                 }
                 self._batch_jobs.append(job)
                 tree.insert("", "end", iid=job["iid"], values=(job["name"], "—", "0.0", job["status"]))
@@ -2975,20 +3072,7 @@ class RapidGUI(tk.Tk):
             old_sched = getattr(self, "_batch_sched", None)
             if old_sched is not None:
                 old_sched.close()
-            def _batch_bytes() -> int:
-                total_done = 0
-                for jb in jobs_snapshot:
-                    st_ = jb["state"]
-                    if jb["ok"]:
-                        total_done += jb["total"]
-                    elif st_ is not None:
-                        total_done += st_.bytes_downloaded
-                return total_done
-
-            self._batch_sched = _ChunkScheduler(
-                MAX_WORKERS, self.log, self.log_q, self.tr,
-                start_limit=nw, bytes_fn=_batch_bytes,
-            )
+            self._batch_sched = _ChunkScheduler(MAX_WORKERS, self.log, self.log_q, self.tr)
             self._batch_gate = threading.Semaphore(4)
             for j in jobs_snapshot:
                 threading.Thread(
@@ -3078,17 +3162,38 @@ class RapidGUI(tk.Tk):
                 session = make_session(log_backend=False)
                 info = inspect_url(session, url, self.log)
             if info.total_bytes <= 0:
-                raise RuntimeError("O servidor não informou um tamanho válido para o arquivo.")
+                raise RuntimeError("The server did not report a valid file size.")
             if stop.is_set():
                 raise InterruptedError()
 
             base = _safe_filename(info.suggested_name or job["name"]) or "download"
+            use_range = bool(info.accepts_range)
+            chunks = []
+            resumed = False
             with claim_lock:
                 stem, suffix = Path(base).stem, Path(base).suffix
                 cand, idx = folder / base, 1
-                while cand.exists() or _state_path(str(cand)).exists() or str(cand) in claimed:
-                    cand = folder / f"{stem} ({idx}){suffix}"
-                    idx += 1
+                if use_range and str(cand) not in claimed and cand.is_file():
+                    saved = load_state(str(cand))
+                    try:
+                        old = [
+                            Chunk(
+                                index=int(c["index"]), start=int(c["start"]), end=int(c["end"]),
+                                done=bool(c["done"]), bytes_done=int(c.get("bytes_done", 0)),
+                                sha256=str(c.get("sha256", "")),
+                            )
+                            for c in saved["chunks"]
+                        ]
+                        shape = [Chunk(index=c.index, start=c.start, end=c.end) for c in old]
+                        if _saved_state_matches(saved, shape, url, info.total_bytes, str(cand.resolve())):
+                            chunks = old
+                            resumed = True
+                    except Exception:
+                        resumed = False
+                if not resumed:
+                    while cand.exists() or _state_path(str(cand)).exists() or str(cand) in claimed:
+                        cand = folder / f"{stem} ({idx}){suffix}"
+                        idx += 1
                 claimed.add(str(cand))
             file_name = str(cand.resolve())
             job["name"] = cand.name
@@ -3096,9 +3201,23 @@ class RapidGUI(tk.Tk):
             job["total"] = info.total_bytes
             self.log.info(self.tr.t("log_batch_verified", name=cand.name, size=human_size(info.total_bytes), range=info.accepts_range))
 
-            use_range = bool(info.accepts_range)
-            if use_range:
-                part = max(MIN_SPLIT_SIZE, CHUNK_PART_SIZE // 2)
+            if resumed:
+                for rc in chunks:
+                    if stop.is_set():
+                        raise InterruptedError()
+                    if rc.done and _hash_file_region(file_name, rc.start, rc.size) != rc.sha256:
+                        rc.done = False
+                        rc.bytes_done = 0
+                        rc.sha256 = ""
+                done_count = sum(1 for rc in chunks if rc.done)
+                self.log.info(
+                    f"Resuming '{cand.name}': {done_count}/{len(chunks)} parts complete."
+                )
+            elif use_range:
+                part = min(
+                    CHUNK_PART_SIZE // 2,
+                    max(MIN_SPLIT_SIZE, -(-info.total_bytes // (2 * max(1, n_workers)))),
+                )
                 chunks, offset = [], 0
                 while offset < info.total_bytes:
                     end = min(offset + part - 1, info.total_bytes - 1)
@@ -3108,25 +3227,32 @@ class RapidGUI(tk.Tk):
                 chunks = [Chunk(index=0, start=0, end=info.total_bytes - 1)]
                 n_workers = 1
 
-            free_bytes = shutil.disk_usage(folder).free
-            if free_bytes < info.total_bytes:
-                raise OSError(
-                    f"Espaço insuficiente: arquivo requer {human_size(info.total_bytes)}, "
-                    f"mas há {human_size(free_bytes)} livres."
-                )
-            if use_range:
-                _preallocate(file_name, info.total_bytes)
-            else:
-                with open(file_name, "wb"):
-                    pass
+            if not resumed:
+                free_bytes = shutil.disk_usage(folder).free
+                if free_bytes < info.total_bytes:
+                    raise OSError(
+                        f"Insufficient disk space: file requires {human_size(info.total_bytes)}, "
+                        f"but only {human_size(free_bytes)} is free."
+                    )
+                if use_range:
+                    _preallocate(file_name, info.total_bytes)
+                else:
+                    with open(file_name, "wb"):
+                        pass
 
             state = DownloadState(url=url, file_name=file_name, total_bytes=info.total_bytes,
                                   n_workers=n_workers, chunks=chunks)
+            if resumed:
+                with state._lock:
+                    state._bytes_done = sum(rc.bytes_done for rc in chunks)
             job["state"] = state
             if use_range:
                 save_state(state)
             job["status"] = self.tr.t("batch_st_downloading")
-            self.log.info(self.tr.t("log_batch_ready", name=job["name"], parts=len(chunks)))
+            self.log.info(self.tr.t(
+                "log_batch_ready", name=job["name"], parts=len(chunks),
+                part=human_size(chunks[0].size), conns=n_workers,
+            ))
 
             def run(target: "list[Chunk]", ranged: bool, st: DownloadState) -> None:
                 file_lock = threading.Lock()
@@ -3135,7 +3261,7 @@ class RapidGUI(tk.Tk):
                     if not pending or stop.is_set():
                         return
                     abort = threading.Event()
-                    entry = self._batch_sched.submit(st, pending, ranged, file_lock, abort, stop)
+                    entry = self._batch_sched.submit(st, pending, ranged, file_lock, abort, stop, job["order"])
                     while not entry["evt"].wait(0.5):
                         pass
                     if abort.is_set() or stop.is_set() or st.fatal_error or st.range_error:
@@ -3180,12 +3306,12 @@ class RapidGUI(tk.Tk):
                 else:
                     clear_state(file_name)
                 job["status"] = self.tr.t("batch_st_failed")
-                self.log.error(f"{job['name']}: {len(failed)} parte(s) pendente(s): {failed[:10]}")
+                self.log.error(f"{job['name']}: {len(failed)} part(s) pending: {failed[:10]}")
                 return
 
             actual = Path(file_name).stat().st_size
             if actual != info.total_bytes:
-                raise IOError(f"Tamanho final inválido: esperado {info.total_bytes} bytes, encontrado {actual}.")
+                raise IOError(f"Invalid final size: expected {info.total_bytes} bytes, found {actual}.")
             with Path(file_name).open("rb+") as ff:
                 ff.flush()
                 os.fsync(ff.fileno())
@@ -3224,8 +3350,6 @@ class RapidGUI(tk.Tk):
         except tk.TclError:
             allow_sleep(self.log)
             self.running = False
-
-    
 
     def _poll_log(self):
         try:

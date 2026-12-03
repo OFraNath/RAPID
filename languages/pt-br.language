@@ -75,8 +75,10 @@
     "batch_select_to_cancel": "Selecione na lista os downloads que deseja cancelar.",
     "batch_st_preparing": "Preparando arquivo...",
     "log_worker_unexpected": "Worker terminou com erro inesperado: {error}",
-    "log_batch_conn_adjusted": "[lote] conexões ajustadas: {old} -> {new} ({speed} MB/s)",
+    "log_batch_file_up": "[lote] {name}: {old} -> {new} conexões ({before} -> {after} MB/s)",
+    "log_batch_file_locked": "[lote] {name}: estabilizado em {conns} conexão(ões) ({speed} MB/s)",
+    "log_batch_file_cut": "[lote] {name}: {old} -> {new} conexões após falha em uma parte",
     "log_batch_verifying": "[lote] verificando {url}",
     "log_batch_verified": "[lote] {name}: verificado ({size}, Range={range}); preparando arquivo",
-    "log_batch_ready": "[lote] {name}: arquivo pronto; iniciando {parts} parte(s)"
+    "log_batch_ready": "[lote] {name}: arquivo pronto; {parts} parte(s) de {part}, até {conns} conexão(ões)"
 }
