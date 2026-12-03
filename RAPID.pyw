@@ -336,7 +336,7 @@ MIN_SPLIT_SIZE  = 4  * 1024 * 1024
 MAX_RETRIES     = 4
 CONNECT_TIMEOUT = 20
 READ_TIMEOUT    = 60
-WRITE_BUF_SIZE  = 8  * 1024 * 1024
+WRITE_BUF_SIZE  = 1  * 1024 * 1024
 PROBE_RANGE_SIZE = 1023
 PROBE_SMALL_SIZE = 1023
 MAX_ROUNDS       = 3
@@ -691,7 +691,6 @@ def save_state(state: "DownloadState") -> None:
             with tmp.open("w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
                 f.flush()
-                os.fsync(f.fileno())
             os.replace(tmp, path)
     except OSError as e:
         _EARLY_LOG.warning(
@@ -763,7 +762,7 @@ def _saved_state_matches(saved: Optional[dict], fresh_chunks: list[Chunk], url: 
                 return False
             if not done and count == fresh.size:
                 return False
-        return Path(file_name).is_file() and Path(file_name).stat().st_size == total_bytes
+        return Path(file_name).is_file() and Path(file_name).stat().st_size <= total_bytes
     except (OSError, TypeError, ValueError, KeyError):
         return False
 
@@ -980,15 +979,15 @@ def inspect_url(session, url: str, log: logging.Logger) -> ServerInfo:
     ctype = "application/octet-stream"
     name = _safe_filename(Path(unquote(parsed.path)).name or "download")
     try:
-        head = _request_with_retries(
-            session, "head", url, log,
-            timeout=(CONNECT_TIMEOUT, 20), allow_redirects=True,
-        )
-        if head.status_code not in (405, 501):
-            head.raise_for_status()
+        head = session.head(url, timeout=(CONNECT_TIMEOUT, 15), allow_redirects=True)
+        if head.status_code < 400:
             total = int(head.headers.get("Content-Length", 0) or 0)
             ctype = str(head.headers.get("Content-Type", ctype))
             name = _response_filename(head, url)
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.exceptions.RequestException, ValueError):
+        head = None
     finally:
         if head is not None:
             head.close()
@@ -1111,7 +1110,10 @@ def worker(
             chunk.bytes_done += amount
             chunk.sha256 = digest.hexdigest()
             state._bytes_done += amount
-        save_state(state)
+        now = time.monotonic()
+        if now - getattr(state, "_last_save", 0.0) >= 2.0 or chunk.bytes_done >= chunk.size:
+            state._last_save = now
+            save_state(state)
 
     while not stop_event.is_set() and not abort_event.is_set():
         try:
@@ -1367,6 +1369,11 @@ def worker(
             chunk_q.task_done()
 
 
+def _preallocate(path: str, size: int) -> None:
+    with open(path, "wb"):
+        pass
+
+
 def human_size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024:
@@ -1414,6 +1421,136 @@ class _Tooltip:
 
     def update_text(self):
         self._hide()
+
+
+class _ChunkScheduler:
+
+    def __init__(self, n_threads: int, log: logging.Logger, log_q, tr: "Translator",
+                 start_limit: Optional[int] = None, bytes_fn=None):
+        self.cv = threading.Condition()
+        self.entries: list = []
+        self.closed = False
+        self.log = log
+        self.log_q = log_q
+        self.tr = tr
+        self.cap = max(1, n_threads)
+        self.base = max(1, min(start_limit or self.cap, self.cap))
+        self.limit = self.base
+        self.running = 0
+        self.bytes_fn = bytes_fn
+        self.threads = [
+            threading.Thread(target=self._loop, args=(i,), name=f"RAPID-sched-{i}", daemon=True)
+            for i in range(self.cap)
+        ]
+        for t in self.threads:
+            t.start()
+        if bytes_fn is not None and self.cap > self.base:
+            threading.Thread(target=self._control, name="RAPID-sched-ctl", daemon=True).start()
+
+    def _control(self) -> None:
+        prev_bytes = self.bytes_fn()
+        prev_t = time.monotonic()
+        last_speed = 0.0
+        while True:
+            with self.cv:
+                if self.closed:
+                    return
+                self.cv.wait(4.0)
+                if self.closed:
+                    return
+                demand = sum(len(e["pending"]) + e["active"] for e in self.entries)
+                limit = self.limit
+            now = time.monotonic()
+            cur = self.bytes_fn()
+            speed = max(0, cur - prev_bytes) / max(1e-6, now - prev_t)
+            prev_bytes, prev_t = cur, now
+            new = limit
+            if demand > limit:
+                if speed >= last_speed * 1.05:
+                    new = min(self.cap, limit + 2)
+                elif speed < last_speed * 0.85:
+                    new = max(self.base, limit - 2)
+            if new != limit:
+                with self.cv:
+                    self.limit = new
+                    self.cv.notify_all()
+                self.log.info(self.tr.t("log_batch_conn_adjusted", old=limit, new=new, speed=f"{speed / 1e6:.1f}"))
+            last_speed = speed
+
+    def submit(self, state, chunks, ranged, file_lock, abort, stop) -> dict:
+        entry = {
+            "state": state, "pending": list(chunks), "ranged": ranged, "file_lock": file_lock,
+            "abort": abort, "stop": stop, "active": 0, "remaining": len(chunks),
+            "evt": threading.Event(),
+        }
+        with self.cv:
+            self.entries.append(entry)
+            self.cv.notify_all()
+        return entry
+
+    def close(self) -> None:
+        with self.cv:
+            self.closed = True
+            for e in list(self.entries):
+                e["remaining"] -= len(e["pending"])
+                e["pending"].clear()
+                self._finish_if_done(e)
+            self.cv.notify_all()
+
+    def _finish_if_done(self, e: dict) -> None:
+        if e["remaining"] <= 0 and e in self.entries:
+            self.entries.remove(e)
+            e["evt"].set()
+
+    def _take(self):
+        with self.cv:
+            while not self.closed:
+                best = None
+                for e in list(self.entries):
+                    if e["stop"].is_set() or e["abort"].is_set():
+                        e["remaining"] -= len(e["pending"])
+                        e["pending"].clear()
+                    if e["pending"] and (best is None or e["active"] < best["active"]):
+                        best = e
+                    self._finish_if_done(e)
+                if best is not None and best["pending"] and self.running < self.limit:
+                    chunk = best["pending"].pop(0)
+                    best["active"] += 1
+                    self.running += 1
+                    return best, chunk
+                self.cv.wait(0.5)
+        return None
+
+    def _loop(self, wid: int) -> None:
+        session = make_session(log_backend=False)
+        try:
+            while True:
+                item = self._take()
+                if item is None:
+                    break
+                e, chunk = item
+                try:
+                    q: "queue.Queue[Chunk]" = queue.Queue()
+                    q.put(chunk)
+                    worker(
+                        wid, session, e["state"], q, e["file_lock"], self.log, e["stop"],
+                        self.log_q, self.tr, None, e["abort"], e["ranged"],
+                    )
+                except Exception as ex:
+                    self.log.error(self.tr.t("log_worker_unexpected", error=_redact_error(ex, e["state"].url)))
+                    e["abort"].set()
+                finally:
+                    with self.cv:
+                        e["active"] -= 1
+                        self.running -= 1
+                        e["remaining"] -= 1
+                        self._finish_if_done(e)
+                        self.cv.notify_all()
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 class RapidGUI(tk.Tk):
@@ -1465,6 +1602,11 @@ class RapidGUI(tk.Tk):
 
         self._log_buffer: "list[str]" = []
         self._fade_counter = 0
+
+        self._batch_win = None
+        self._batch_jobs: "list[dict]" = []
+        self._batch_stop = threading.Event()
+        self._batch_folder = str(Path.home() / "Downloads")
 
         self._build_ui()
         self._apply_theme()
@@ -1578,6 +1720,9 @@ class RapidGUI(tk.Tk):
 
         self.btn_cancel = ttk.Button(frm_actions, text=self.tr.t("cancel_btn"), command=self._on_cancel, state="disabled")
         self.btn_cancel.pack(side="left", padx=4)
+
+        self.btn_batch = ttk.Button(frm_actions, text=self.tr.t("batch_btn"), command=self._open_batch_window)
+        self.btn_batch.pack(side="left", padx=4)
 
         self.btn_open_log = ttk.Button(frm_actions, text=self.tr.t("open_log_btn"), command=self._open_log)
         self.btn_open_log.pack(side="right", padx=4)
@@ -1714,6 +1859,7 @@ class RapidGUI(tk.Tk):
         self.btn_start.configure(text=self.tr.t("download_btn"))
         self.btn_cancel.configure(text=self.tr.t("cancel_btn"))
         self.btn_open_log.configure(text=self.tr.t("open_log_btn"))
+        self.btn_batch.configure(text=self.tr.t("batch_btn"))
         self.frm_prog.configure(text=self.tr.t("progress_frame"))
         self.frm_log.configure(text=self.tr.t("log_frame"))
         if not self.running and self.state is None:
@@ -2307,18 +2453,24 @@ class RapidGUI(tk.Tk):
             self.btn_cancel.configure(state="disabled")
             self.btn_verify.configure(state="disabled")
             self._stop_rgb_cycle()
+            self._close_deadline = time.monotonic() + 5
             self.after(100, self._close_when_worker_stops)
             return
         self._close_now()
 
     def _close_when_worker_stops(self):
         thread = self.download_thread
-        if thread is not None and thread.is_alive():
+        if (thread is not None and thread.is_alive()
+                and time.monotonic() < getattr(self, "_close_deadline", 0)):
             self.after(100, self._close_when_worker_stops)
             return
         self._close_now()
 
     def _close_now(self):
+        try:
+            self._cancel_all_batch()
+        except Exception:
+            pass
         try:
             self._stop_rgb_cycle()
             self.log.info("RAPID closed by user")
@@ -2330,10 +2482,30 @@ class RapidGUI(tk.Tk):
         except Exception:
             pass
         try:
+            self.stop_event.set()
+        except Exception:
+            pass
+        try:
             allow_sleep(self.log)
         except Exception:
             pass
-        self.destroy()
+        deadline = time.monotonic() + 3
+        me = threading.current_thread()
+        while time.monotonic() < deadline and any(
+            t is not me and t.is_alive() and t.name.startswith("RAPID-")
+            for t in threading.enumerate()
+        ):
+            time.sleep(0.05)
+        for h in self.log.handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        os._exit(0)
 
     def _open_log(self):
         try:
@@ -2476,8 +2648,7 @@ class RapidGUI(tk.Tk):
                             f"mas há {human_size(free_bytes)} livres."
                         )
                     if use_range:
-                        with open(file_name, "wb") as f:
-                            f.truncate(info.total_bytes)
+                        _preallocate(file_name, info.total_bytes)
                     else:
                         with open(file_name, "wb"):
                             pass
@@ -2624,6 +2795,417 @@ class RapidGUI(tk.Tk):
                     inspect_session.close()
                 except Exception:
                     pass
+
+    _BATCH_PLACEHOLDER = "[LINK 1]\n[LINK 2]\n[LINK 3]\n..."
+
+    def _open_batch_window(self):
+        win = self._batch_win
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            return
+
+        c = self.th.colors()
+        win = tk.Toplevel(self)
+        self._batch_win = win
+        win.title(self.tr.t("batch_title"))
+        win.geometry("620x520")
+        win.minsize(520, 420)
+        win.configure(bg=c["background_color"])
+        win.transient(self)
+        try:
+            if self._swap_icon is not None:
+                win.iconphoto(False, self._swap_icon)
+        except Exception:
+            pass
+
+        pad = {"padx": 8, "pady": 4}
+
+        frm_in = ttk.LabelFrame(win, text=self.tr.t("batch_links_frame"))
+        frm_in.pack(fill="both", expand=False, **pad)
+
+        txt_wrap = ttk.Frame(frm_in)
+        txt_wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        txt = tk.Text(
+            txt_wrap, height=8, wrap="none", undo=True,
+            bg=c["input_background_color"], fg=c["secondary_text_color"],
+            insertbackground=c["input_text_color"], relief="flat",
+            highlightthickness=1, highlightbackground=c["border_color"],
+            highlightcolor=c["accent_color"],
+            font=("Consolas", 9) if self._font_ok("Consolas") else ("Courier", 9),
+        )
+        sb = ttk.Scrollbar(txt_wrap, command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        txt.insert("1.0", self._BATCH_PLACEHOLDER)
+        txt._placeholder = True
+
+        def _clear_ph(_e=None):
+            if getattr(txt, "_placeholder", False):
+                txt.delete("1.0", "end")
+                txt.configure(fg=c["input_text_color"])
+                txt._placeholder = False
+
+        def _restore_ph(_e=None):
+            if not txt.get("1.0", "end").strip():
+                txt.delete("1.0", "end")
+                txt.insert("1.0", self._BATCH_PLACEHOLDER)
+                txt.configure(fg=c["secondary_text_color"])
+                txt._placeholder = True
+
+        txt.bind("<FocusIn>", _clear_ph)
+        txt.bind("<FocusOut>", _restore_ph)
+
+        frm_opt = ttk.Frame(win)
+        frm_opt.pack(fill="x", **pad)
+        ttk.Label(frm_opt, text=self.tr.t("batch_folder_label")).pack(side="left")
+        folder_var = tk.StringVar(value=self._batch_folder)
+        ttk.Entry(frm_opt, textvariable=folder_var).pack(side="left", fill="x", expand=True, padx=6)
+
+        def _browse():
+            d = filedialog.askdirectory(initialdir=folder_var.get() or str(Path.home()), parent=win)
+            if d:
+                folder_var.set(d)
+
+        ttk.Button(frm_opt, text=self.tr.t("browse_btn"), command=_browse).pack(side="left")
+
+        frm_opt2 = ttk.Frame(win)
+        frm_opt2.pack(fill="x", **pad)
+        ttk.Label(frm_opt2, text=self.tr.t("workers_label")).pack(side="left")
+        bw_var = tk.IntVar(value=max(1, min(int(self.workers_var.get() or DEFAULT_WORKERS), MAX_WORKERS)))
+        ttk.Spinbox(frm_opt2, from_=1, to=MAX_WORKERS, textvariable=bw_var, width=6).pack(side="left", padx=6)
+
+        frm_btn = ttk.Frame(win)
+        frm_btn.pack(fill="x", **pad)
+        btn_go = ttk.Button(frm_btn, text=self.tr.t("batch_start_btn"))
+        btn_go.pack(side="left")
+        btn_stop = ttk.Button(frm_btn, text=self.tr.t("batch_cancel_selected"), state="disabled")
+        btn_stop.pack(side="left", padx=6)
+        btn_stop_all = ttk.Button(frm_btn, text=self.tr.t("batch_cancel_all"), state="disabled")
+        btn_stop_all.pack(side="left")
+        summary_var = tk.StringVar(value="")
+        ttk.Label(frm_btn, textvariable=summary_var, style="Muted.TLabel").pack(side="right")
+
+        frm_list = ttk.LabelFrame(win, text=self.tr.t("progress_frame"))
+        frm_list.pack(fill="both", expand=True, **pad)
+
+        style_name = "Batch.Treeview"
+        self.style.configure(
+            style_name, background=c["input_background_color"], fieldbackground=c["input_background_color"],
+            foreground=c["input_text_color"], bordercolor=c["border_color"], rowheight=22,
+        )
+        self.style.configure(
+            style_name + ".Heading", background=c["button_background_color"],
+            foreground=c["button_text_color"], bordercolor=c["border_color"],
+        )
+        self.style.map(
+            style_name,
+            background=[("selected", c["accent_color"])],
+            foreground=[("selected", c["input_background_color"])],
+        )
+        tree = ttk.Treeview(
+            frm_list, columns=("name", "size", "pct", "status"), show="headings",
+            style=style_name, selectmode="extended",
+        )
+        tree.heading("name", text=self.tr.t("batch_col_file"))
+        tree.heading("size", text=self.tr.t("batch_col_size"))
+        tree.heading("pct", text="%")
+        tree.heading("status", text=self.tr.t("batch_col_status"))
+        tree.column("name", width=260, anchor="w")
+        tree.column("size", width=90, anchor="e")
+        tree.column("pct", width=60, anchor="e")
+        tree.column("status", width=150, anchor="w")
+        tsb = ttk.Scrollbar(frm_list, command=tree.yview)
+        tree.configure(yscrollcommand=tsb.set)
+        tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        tsb.pack(side="right", fill="y", pady=6, padx=(0, 6))
+
+        def _parse_links() -> "list[str]":
+            if getattr(txt, "_placeholder", False):
+                return []
+            raw = txt.get("1.0", "end")
+            out = []
+            for m in re.finditer(r"https?://.+?(?=https?://|[\s<>\"']|$)", raw, re.I):
+                u = m.group(0).rstrip(".,;:)]}>")
+                pu = urlparse(u)
+                if pu.scheme.lower() in ("http", "https") and pu.hostname:
+                    out.append(u)
+            return out
+
+        def _start():
+            urls = _parse_links()
+            if not urls:
+                messagebox.showwarning(self.tr.t("app_title"), self.tr.t("batch_warn_no_links"), parent=win)
+                return
+            folder = Path(folder_var.get().strip() or self._batch_folder).expanduser()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                messagebox.showerror(self.tr.t("app_title"), str(e), parent=win)
+                return
+            self._batch_folder = str(folder)
+            try:
+                nw = max(1, min(int(bw_var.get()), MAX_WORKERS))
+            except (ValueError, tk.TclError):
+                nw = DEFAULT_WORKERS
+
+            for iid in tree.get_children():
+                tree.delete(iid)
+            self._batch_stop = threading.Event()
+            self._batch_jobs = []
+            claimed: "set[str]" = set()
+            claim_lock = threading.Lock()
+            for i, u in enumerate(urls):
+                job = {
+                    "iid": f"j{i}", "url": u, "name": _safe_filename(Path(unquote(urlparse(u).path)).name) or "download",
+                    "total": 0, "done": 0, "status": self.tr.t("batch_st_queued"), "finished": False, "ok": False,
+                    "state": None, "stop": threading.Event(),
+                }
+                self._batch_jobs.append(job)
+                tree.insert("", "end", iid=job["iid"], values=(job["name"], "—", "0.0", job["status"]))
+
+            btn_go.configure(state="disabled")
+            btn_stop.configure(state="normal")
+            btn_stop_all.configure(state="normal")
+            prevent_sleep(self.log)
+            stop = self._batch_stop
+            jobs_snapshot = list(self._batch_jobs)
+            old_sched = getattr(self, "_batch_sched", None)
+            if old_sched is not None:
+                old_sched.close()
+            def _batch_bytes() -> int:
+                total_done = 0
+                for jb in jobs_snapshot:
+                    st_ = jb["state"]
+                    if jb["ok"]:
+                        total_done += jb["total"]
+                    elif st_ is not None:
+                        total_done += st_.bytes_downloaded
+                return total_done
+
+            self._batch_sched = _ChunkScheduler(
+                MAX_WORKERS, self.log, self.log_q, self.tr,
+                start_limit=nw, bytes_fn=_batch_bytes,
+            )
+            self._batch_gate = threading.Semaphore(4)
+            for j in jobs_snapshot:
+                threading.Thread(
+                    target=self._batch_job, args=(j, folder, nw, stop, claimed, claim_lock),
+                    name="RAPID-batch", daemon=True,
+                ).start()
+
+            def refresh():
+                if not win.winfo_exists():
+                    return
+                ok = sum(1 for j in self._batch_jobs if j["finished"] and j["ok"])
+                bad = sum(1 for j in self._batch_jobs if j["finished"] and not j["ok"])
+                for j in self._batch_jobs:
+                    st = j["state"]
+                    done = min(st.bytes_downloaded, j["total"]) if (st is not None and j["total"] > 0) else j["done"]
+                    pct = (done / j["total"] * 100) if j["total"] > 0 else 0.0
+                    if j["ok"]:
+                        pct = 100.0
+                    try:
+                        tree.item(j["iid"], values=(
+                            j["name"], human_size(j["total"]) if j["total"] > 0 else "—",
+                            f"{pct:.1f}", j["status"],
+                        ))
+                    except tk.TclError:
+                        return
+                summary_var.set(self.tr.t("batch_summary", ok=ok, bad=bad, total=len(self._batch_jobs)))
+                if all(j["finished"] for j in self._batch_jobs):
+                    btn_go.configure(state="normal")
+                    btn_stop.configure(state="disabled")
+                    btn_stop_all.configure(state="disabled")
+                    self._batch_sched.close()
+                    allow_sleep(self.log)
+                    return
+                win.after(300, refresh)
+
+            refresh()
+
+        def _stop():
+            selected = set(tree.selection())
+            if not selected:
+                messagebox.showinfo(self.tr.t("app_title"), self.tr.t("batch_select_to_cancel"), parent=win)
+                return
+            for j in self._batch_jobs:
+                if j["iid"] in selected and not j["finished"]:
+                    j["stop"].set()
+                    j["status"] = self.tr.t("batch_st_cancelled")
+
+        def _stop_all():
+            self._cancel_all_batch()
+
+        btn_go.configure(command=_start)
+        btn_stop.configure(command=_stop)
+        btn_stop_all.configure(command=_stop_all)
+
+        def _on_win_close():
+            running = any(not j["finished"] and not j["stop"].is_set() for j in self._batch_jobs)
+            if running:
+                if not messagebox.askyesno(self.tr.t("confirm_close_title"), self.tr.t("confirm_close_msg"), parent=win):
+                    return
+                self._cancel_all_batch()
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _on_win_close)
+
+    def _cancel_all_batch(self) -> None:
+        self._batch_stop.set()
+        for j in self._batch_jobs:
+            if not j["finished"]:
+                j["stop"].set()
+                j["status"] = self.tr.t("batch_st_cancelled")
+
+    def _batch_job(self, job: dict, folder: Path, n_workers: int, stop: threading.Event,
+                   claimed: "set[str]", claim_lock: threading.Lock) -> None:
+        stop = job["stop"]
+        url = job["url"]
+        session = None
+        file_name = ""
+        try:
+            if stop.is_set():
+                raise InterruptedError()
+            job["status"] = self.tr.t("batch_st_queued")
+            with self._batch_gate:
+                if stop.is_set():
+                    raise InterruptedError()
+                job["status"] = self.tr.t("status_checking")
+                self.log.info(self.tr.t("log_batch_verifying", url=_safe_url_for_log(url)))
+                session = make_session(log_backend=False)
+                info = inspect_url(session, url, self.log)
+            if info.total_bytes <= 0:
+                raise RuntimeError("O servidor não informou um tamanho válido para o arquivo.")
+            if stop.is_set():
+                raise InterruptedError()
+
+            base = _safe_filename(info.suggested_name or job["name"]) or "download"
+            with claim_lock:
+                stem, suffix = Path(base).stem, Path(base).suffix
+                cand, idx = folder / base, 1
+                while cand.exists() or _state_path(str(cand)).exists() or str(cand) in claimed:
+                    cand = folder / f"{stem} ({idx}){suffix}"
+                    idx += 1
+                claimed.add(str(cand))
+            file_name = str(cand.resolve())
+            job["name"] = cand.name
+            job["status"] = self.tr.t("batch_st_preparing")
+            job["total"] = info.total_bytes
+            self.log.info(self.tr.t("log_batch_verified", name=cand.name, size=human_size(info.total_bytes), range=info.accepts_range))
+
+            use_range = bool(info.accepts_range)
+            if use_range:
+                part = max(MIN_SPLIT_SIZE, CHUNK_PART_SIZE // 2)
+                chunks, offset = [], 0
+                while offset < info.total_bytes:
+                    end = min(offset + part - 1, info.total_bytes - 1)
+                    chunks.append(Chunk(index=len(chunks), start=offset, end=end))
+                    offset = end + 1
+            else:
+                chunks = [Chunk(index=0, start=0, end=info.total_bytes - 1)]
+                n_workers = 1
+
+            free_bytes = shutil.disk_usage(folder).free
+            if free_bytes < info.total_bytes:
+                raise OSError(
+                    f"Espaço insuficiente: arquivo requer {human_size(info.total_bytes)}, "
+                    f"mas há {human_size(free_bytes)} livres."
+                )
+            if use_range:
+                _preallocate(file_name, info.total_bytes)
+            else:
+                with open(file_name, "wb"):
+                    pass
+
+            state = DownloadState(url=url, file_name=file_name, total_bytes=info.total_bytes,
+                                  n_workers=n_workers, chunks=chunks)
+            job["state"] = state
+            if use_range:
+                save_state(state)
+            job["status"] = self.tr.t("batch_st_downloading")
+            self.log.info(self.tr.t("log_batch_ready", name=job["name"], parts=len(chunks)))
+
+            def run(target: "list[Chunk]", ranged: bool, st: DownloadState) -> None:
+                file_lock = threading.Lock()
+                for _round in range(MAX_ROUNDS):
+                    pending = [ch for ch in target if not ch.done]
+                    if not pending or stop.is_set():
+                        return
+                    abort = threading.Event()
+                    entry = self._batch_sched.submit(st, pending, ranged, file_lock, abort, stop)
+                    while not entry["evt"].wait(0.5):
+                        pass
+                    if abort.is_set() or stop.is_set() or st.fatal_error or st.range_error:
+                        return
+
+            run(chunks, use_range, state)
+
+            if stop.is_set():
+                if use_range:
+                    save_state(state)
+                else:
+                    clear_state(file_name)
+                job["status"] = self.tr.t("batch_st_cancelled")
+                return
+
+            if state.range_error and use_range and not state.fatal_error:
+                clear_state(file_name)
+                with open(file_name, "wb"):
+                    pass
+                single = Chunk(index=0, start=0, end=info.total_bytes - 1)
+                state = DownloadState(url=url, file_name=file_name, total_bytes=info.total_bytes,
+                                      n_workers=1, chunks=[single])
+                job["state"] = state
+                use_range = False
+                run([single], False, state)
+                if stop.is_set():
+                    clear_state(file_name)
+                    job["status"] = self.tr.t("batch_st_cancelled")
+                    return
+
+            if state.fatal_error:
+                if use_range:
+                    save_state(state)
+                job["status"] = self.tr.t("batch_st_failed")
+                self.log.error(f"{job['name']}: {state.fatal_error}")
+                return
+
+            failed = [c.index for c in state.chunks if not c.done or c.bytes_done != c.size]
+            if failed:
+                if use_range:
+                    save_state(state)
+                else:
+                    clear_state(file_name)
+                job["status"] = self.tr.t("batch_st_failed")
+                self.log.error(f"{job['name']}: {len(failed)} parte(s) pendente(s): {failed[:10]}")
+                return
+
+            actual = Path(file_name).stat().st_size
+            if actual != info.total_bytes:
+                raise IOError(f"Tamanho final inválido: esperado {info.total_bytes} bytes, encontrado {actual}.")
+            with Path(file_name).open("rb+") as ff:
+                ff.flush()
+                os.fsync(ff.fileno())
+            clear_state(file_name)
+            job["done"] = info.total_bytes
+            job["ok"] = True
+            job["status"] = self.tr.t("batch_st_done")
+            self.log.info(f"✓ {job['name']} — {human_size(info.total_bytes)}")
+        except InterruptedError:
+            job["status"] = self.tr.t("batch_st_cancelled")
+        except Exception as e:
+            job["status"] = self.tr.t("batch_st_failed")
+            self.log.error(f"{job['name']}: {_friendly_network_error(e, url)}")
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            job["finished"] = True
 
     def _finish(self, success: bool):
         def update_ui():
