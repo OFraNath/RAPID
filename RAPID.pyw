@@ -1074,6 +1074,30 @@ def _is_dns_error(error: BaseException) -> bool:
             or "temporary failure in name resolution" in text)
 
 
+def _preallocate(f, size: int) -> None:
+    size = int(size)
+    f.flush()
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+            k32.SetEndOfFile.restype = wintypes.BOOL
+            f.seek(size)
+            if k32.SetEndOfFile(wintypes.HANDLE(msvcrt.get_osfhandle(f.fileno()))):
+                f.seek(0)
+                return
+            _EARLY_LOG.warning(
+                f"SetEndOfFile failed (error {ctypes.get_last_error()}); falling back to truncate()."
+            )
+        except Exception as e:
+            _EARLY_LOG.warning(f"Fast preallocation unavailable ({e}); falling back to truncate().")
+    f.seek(0)
+    f.truncate(size)
+
+
 def _hash_file_region(file_name: str, start: int, length: int) -> str:
     digest = hashlib.sha256()
     remaining = int(length)
@@ -1361,11 +1385,6 @@ def worker(
                                chunk=chunk.index, retries=MAX_RETRIES))
         finally:
             chunk_q.task_done()
-
-
-def _preallocate(path: str, size: int) -> None:
-    with open(path, "wb"):
-        pass
 
 
 def human_size(n: float) -> str:
@@ -2750,7 +2769,11 @@ class RapidGUI(tk.Tk):
                             f"but only {human_size(free_bytes)} is free."
                         )
                     if use_range:
-                        _preallocate(file_name, info.total_bytes)
+                        self.log.info(f"Reserving {human_size(info.total_bytes)} on disk...")
+                        _t0 = time.monotonic()
+                        with open(file_name, "wb") as f:
+                            _preallocate(f, info.total_bytes)
+                        self.log.info(f"File reserved in {time.monotonic() - _t0:.1f}s")
                     else:
                         with open(file_name, "wb"):
                             pass
