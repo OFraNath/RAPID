@@ -1074,30 +1074,6 @@ def _is_dns_error(error: BaseException) -> bool:
             or "temporary failure in name resolution" in text)
 
 
-def _preallocate(f, size: int) -> None:
-    size = int(size)
-    f.flush()
-    if os.name == "nt":
-        try:
-            import ctypes
-            import msvcrt
-            from ctypes import wintypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.SetEndOfFile.argtypes = [wintypes.HANDLE]
-            k32.SetEndOfFile.restype = wintypes.BOOL
-            f.seek(size)
-            if k32.SetEndOfFile(wintypes.HANDLE(msvcrt.get_osfhandle(f.fileno()))):
-                f.seek(0)
-                return
-            _EARLY_LOG.warning(
-                f"SetEndOfFile failed (error {ctypes.get_last_error()}); falling back to truncate()."
-            )
-        except Exception as e:
-            _EARLY_LOG.warning(f"Fast preallocation unavailable ({e}); falling back to truncate().")
-    f.seek(0)
-    f.truncate(size)
-
-
 def _hash_file_region(file_name: str, start: int, length: int) -> str:
     digest = hashlib.sha256()
     remaining = int(length)
@@ -1385,6 +1361,11 @@ def worker(
                                chunk=chunk.index, retries=MAX_RETRIES))
         finally:
             chunk_q.task_done()
+
+
+def _preallocate(path: str, size: int) -> None:
+    with open(path, "wb"):
+        pass
 
 
 def human_size(n: float) -> str:
@@ -1986,7 +1967,16 @@ class RapidGUI(tk.Tk):
     def _on_language_change(self, _event=None):
         name_to_code = {name: code for code, name in self._lang_codes}
         code = name_to_code.get(self.lang_var.get(), DEFAULT_LANG)
+        status_keys = (
+            "batch_st_queued", "batch_st_downloading", "batch_st_done", "batch_st_failed",
+            "batch_st_cancelled", "batch_st_preparing", "status_checking",
+        )
+        old_status = {self.tr.t(k): k for k in status_keys}
         self.tr.set_language(code)
+        for job in self._batch_jobs:
+            key = old_status.get(job["status"])
+            if key:
+                job["status"] = self.tr.t(key)
         save_app_config(language=code, log=self.log)
         self._retranslate_static_ui()
 
@@ -2011,6 +2001,14 @@ class RapidGUI(tk.Tk):
             self.status_var.set(self.tr.t("status_ready"))
         if self.info is None:
             self.info_var.set(self.tr.t("info_default"))
+        retranslate_batch = getattr(self, "_batch_retranslate", None)
+        win = self._batch_win
+        if retranslate_batch is not None and win is not None:
+            try:
+                if win.winfo_exists():
+                    retranslate_batch()
+            except tk.TclError:
+                pass
 
     def _on_theme_change(self, _event=None):
         name_to_code = {name: code for code, name in self._theme_codes}
@@ -2769,11 +2767,7 @@ class RapidGUI(tk.Tk):
                             f"but only {human_size(free_bytes)} is free."
                         )
                     if use_range:
-                        self.log.info(f"Reserving {human_size(info.total_bytes)} on disk...")
-                        _t0 = time.monotonic()
-                        with open(file_name, "wb") as f:
-                            _preallocate(f, info.total_bytes)
-                        self.log.info(f"File reserved in {time.monotonic() - _t0:.1f}s")
+                        _preallocate(file_name, info.total_bytes)
                     else:
                         with open(file_name, "wb"):
                             pass
@@ -2980,7 +2974,8 @@ class RapidGUI(tk.Tk):
 
         frm_opt = ttk.Frame(win)
         frm_opt.pack(fill="x", **pad)
-        ttk.Label(frm_opt, text=self.tr.t("batch_folder_label")).pack(side="left")
+        lbl_folder = ttk.Label(frm_opt, text=self.tr.t("batch_folder_label"))
+        lbl_folder.pack(side="left")
         folder_var = tk.StringVar(value=self._batch_folder)
         ttk.Entry(frm_opt, textvariable=folder_var).pack(side="left", fill="x", expand=True, padx=6)
 
@@ -2989,11 +2984,13 @@ class RapidGUI(tk.Tk):
             if d:
                 folder_var.set(d)
 
-        ttk.Button(frm_opt, text=self.tr.t("browse_btn"), command=_browse).pack(side="left")
+        btn_browse = ttk.Button(frm_opt, text=self.tr.t("browse_btn"), command=_browse)
+        btn_browse.pack(side="left")
 
         frm_opt2 = ttk.Frame(win)
         frm_opt2.pack(fill="x", **pad)
-        ttk.Label(frm_opt2, text=self.tr.t("workers_label")).pack(side="left")
+        lbl_bw = ttk.Label(frm_opt2, text=self.tr.t("workers_label"))
+        lbl_bw.pack(side="left")
         bw_var = tk.IntVar(value=max(1, min(int(self.workers_var.get() or DEFAULT_WORKERS), MAX_WORKERS)))
         ttk.Spinbox(frm_opt2, from_=1, to=MAX_WORKERS, textvariable=bw_var, width=6).pack(side="left", padx=6)
 
@@ -3159,6 +3156,26 @@ class RapidGUI(tk.Tk):
             win.destroy()
 
         win.protocol("WM_DELETE_WINDOW", _on_win_close)
+
+        def _retranslate() -> None:
+            tr = self.tr.t
+            try:
+                win.title(tr("batch_title"))
+                frm_in.configure(text=tr("batch_links_frame"))
+                lbl_folder.configure(text=tr("batch_folder_label"))
+                btn_browse.configure(text=tr("browse_btn"))
+                lbl_bw.configure(text=tr("workers_label"))
+                btn_go.configure(text=tr("batch_start_btn"))
+                btn_stop.configure(text=tr("batch_cancel_selected"))
+                btn_stop_all.configure(text=tr("batch_cancel_all"))
+                frm_list.configure(text=tr("progress_frame"))
+                tree.heading("name", text=tr("batch_col_file"))
+                tree.heading("size", text=tr("batch_col_size"))
+                tree.heading("status", text=tr("batch_col_status"))
+            except tk.TclError:
+                pass
+
+        self._batch_retranslate = _retranslate
 
     def _cancel_all_batch(self) -> None:
         self._batch_stop.set()
